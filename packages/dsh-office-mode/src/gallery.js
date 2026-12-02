@@ -3,8 +3,9 @@
  *
  * ## 这一层负责什么
  *
- *   originals/<sha256>.<ext>   原图，按内容哈希寻址；同内容天然去重
- *   thumbs/<sha256>.jpg        缩略图（Pillow 生成；不可用时明确回执，不假装有）
+ *   originals/<sha256>.<ext>   原图，按内容哈希寻址；同内容天然去重（ext 由魔数定：png/jpeg/gif/webp/avif）
+ *   thumbs/<sha256>.jpg        缩略图（Pillow 优先、ffmpeg 兜底；两者都不可用时明确回执，
+ *                              不假装有。AVIF 默认走 ffmpeg 解首帧；都没有时只存原图、thumb 记 null）
  *   manifest.json              真源：事实、审美描述、手工标签/分类/收藏分开存
  *   vectors/text/<key>/<id>.json   文本空间向量（描述 + 标签），key 含模型 + 维度 + 版本
  *   vectors/image/<key>/<id>.json  图文对齐空间向量，key 含通道 + 端点 + 模型 + 维度 + 版本
@@ -32,7 +33,7 @@ import { realpathSync } from 'node:fs';
 import { mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { sniffImageBytes } from './image-bytes.js';
+import { sniffImageBytes, sniffUnsupportedImage } from './image-bytes.js';
 import {
     LOCAL_EMBEDDING_MODEL,
     asVector,
@@ -80,6 +81,17 @@ export const SUMMARY_MAX = 600;
 export const PALETTE_MAX = 8;
 export const TEXT_VECTOR_VERSION = 'text-v1';
 export const DEFAULT_WEIGHTS = { lexical: 0.34, tag: 0.1, textVector: 0.3, imageText: 0.26, imageImage: 0.26 };
+
+/** 向量读盘缓存（进程内 LRU）：检索按候选逐张读 vectors/*.json，不缓存时每次都要读上千个小文件。 */
+const VECTOR_CACHE = new Map();
+const VECTOR_CACHE_MAX = 4096;
+
+/** 视觉/多模态端点普遍只收这几种位图；AVIF/BMP/ICO 这些要先换成 JPEG 再发。 */
+const MODEL_IMAGE_MEDIA = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
+function modelImageMediaSafe(mediaType) {
+    return MODEL_IMAGE_MEDIA.has(String(mediaType || '').toLowerCase());
+}
 
 /** 跨进程 manifest 锁：锁只罩住本地读改写，不跨云端请求。 */
 const MANIFEST_LOCK_FILE = 'manifest.lock';
@@ -350,6 +362,9 @@ export function createPillowThumbnailer({ python = 'python', timeoutMs = 30000 }
                 timeout: timeoutMs,
                 windowsHide: true,
                 maxBuffer: 1024 * 1024,
+                // Windows 上 Python 往管道写 traceback 时若按 ANSI 代码页编码，中文路径
+                // 在 Node 侧会变成乱码（能力面板里的「路径错误」就是它）。强制 UTF-8。
+                env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
             });
         } catch (error) {
             const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : '';
@@ -362,6 +377,111 @@ export function createPillowThumbnailer({ python = 'python', timeoutMs = 30000 }
         } catch {
             return { ok: false, reason: 'Pillow 没有写出缩略图文件。' };
         }
+    };
+}
+
+/**
+ * ffmpeg 缩略图生成器（可选依赖）：Pillow 读不了的 AVIF / HEIC 等交给 ffmpeg 解首帧。
+ *
+ * 不依赖 Pillow 的 AVIF 插件；ffmpeg 不在时返回 ok:false 与原因，原图照样保存。
+ * 输出统一是 JPEG（浏览器与视觉端点都收），长边限制由 scale 表达式完成。
+ */
+/**
+ * ffmpeg 全尺寸转 JPEG：AVIF / HEIC 入库时直接转成 JPEG，后续缩略图、视觉描述、
+ * 浏览器预览都只面对一种格式。只限制极端大的长边（默认 8192），不做 480 缩略。
+ *
+ * 输出文件常常没有 .jpg 扩展名（临时名），所以必须显式 -f image2；否则 ffmpeg
+ * 会拒绝猜容器（实测「Unable to choose an output format」）。
+ */
+export function createFfmpegJpegConverter({ ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg', timeoutMs = 60000, maxSide = 8192, quality = 2 } = {}) {
+    return async function ffmpegJpeg({ sourcePath, targetPath }) {
+        const side = Number.isFinite(Number(maxSide)) ? Math.max(16, Math.trunc(Number(maxSide))) : 8192;
+        const args = ['-hide_banner', '-v', 'error', '-y', '-i', sourcePath, '-frames:v', '1'];
+        // 只在长边超过上限时缩放；常规图片保持原尺寸，避免「转格式」变成「降清晰度」。
+        args.push('-vf', `scale=w='min(${side},iw)':h=-2`);
+        args.push('-c:v', 'mjpeg', '-q:v', String(Math.min(31, Math.max(2, Math.trunc(Number(quality) || 2)))));
+        args.push('-f', 'image2', targetPath);
+        try {
+            await execFileAsync(ffmpeg, args, {
+                timeout: timeoutMs,
+                windowsHide: true,
+                maxBuffer: 4 * 1024 * 1024,
+            });
+        } catch (error) {
+            const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : '';
+            return { ok: false, reason: 'ffmpeg 转 JPEG 失败：' + (stderr || error?.message || String(error)) };
+        }
+        try {
+            const info = await stat(targetPath);
+            if (info.size === 0) return { ok: false, reason: 'ffmpeg 转出来的 JPEG 是空文件。' };
+            return { ok: true, mediaType: 'image/jpeg' };
+        } catch {
+            return { ok: false, reason: 'ffmpeg 没有写出 JPEG 文件。' };
+        }
+    };
+}
+
+export function createFfmpegThumbnailer({ ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg', timeoutMs = 30000 } = {}) {
+    return async function ffmpegThumbnail({ sourcePath, targetPath, maxSide = 480 }) {
+        const side = Math.max(16, Math.trunc(Number(maxSide) || 480));
+        // 逗号在 filtergraph 里是分隔符，表达式里的 min(...,iw) 必须转义；加引号让
+        // ffmpeg 自己解析成 scale 的一个参数，而不是被 shell（这里没有 shell）拆开。
+        const filter = `scale=w='min(${side},iw)':h=-2`;
+        try {
+            await execFileAsync(ffmpeg, [
+                '-hide_banner', '-v', 'error', '-y',
+                '-i', sourcePath,
+                '-frames:v', '1',
+                '-vf', filter,
+                '-c:v', 'mjpeg',
+                '-q:v', '3',
+                // 目标文件名是 .jpg.tmp-<pid>...，没有标准扩展名：不显式指定容器，
+                // ffmpeg 会拒绝猜输出格式（实测「Unable to choose an output format」）。
+                '-f', 'image2',
+                targetPath,
+            ], {
+                timeout: timeoutMs,
+                windowsHide: true,
+                maxBuffer: 2 * 1024 * 1024,
+            });
+        } catch (error) {
+            const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : '';
+            return { ok: false, reason: 'ffmpeg 缩略图失败：' + (stderr || error?.message || String(error)) };
+        }
+        try {
+            const info = await stat(targetPath);
+            if (info.size === 0) return { ok: false, reason: 'ffmpeg 生成的缩略图是空文件。' };
+            return { ok: true, mediaType: 'image/jpeg' };
+        } catch {
+            return { ok: false, reason: 'ffmpeg 没有写出缩略图文件。' };
+        }
+    };
+}
+
+/**
+ * 默认缩略图生成器：Pillow 与 ffmpeg 互补。
+ *
+ * - AVIF / HEIC：先 ffmpeg（Pillow 11.x 默认没有 AVIF 解码），失败再试 Pillow；
+ * - 其它格式：先 Pillow（快、质量稳定），失败再试 ffmpeg（Pillow 没装时仍能出图）。
+ * 两个都失败时把两边的原始原因都带回执，调用方才知道该装哪个。
+ */
+export function createGalleryThumbnailer({ pillow = {}, ffmpeg = {} } = {}) {
+    const pillowThumbnail = createPillowThumbnailer(pillow);
+    const ffmpegThumbnail = createFfmpegThumbnailer(ffmpeg);
+    return async function galleryThumbnail({ sourcePath, targetPath, maxSide = 480 }) {
+        const preferFfmpeg = /\.(avif|heic|heif)$/i.test(String(sourcePath ?? ''));
+        const first = preferFfmpeg
+            ? await ffmpegThumbnail({ sourcePath, targetPath, maxSide })
+            : await pillowThumbnail({ sourcePath, targetPath, maxSide });
+        if (first.ok === true) return first;
+        const second = preferFfmpeg
+            ? await pillowThumbnail({ sourcePath, targetPath, maxSide })
+            : await ffmpegThumbnail({ sourcePath, targetPath, maxSide });
+        if (second.ok === true) return second;
+        return {
+            ok: false,
+            reason: [first.reason, second.reason].filter((line) => typeof line === 'string' && line !== '').join('；'),
+        };
     };
 }
 
@@ -382,7 +502,9 @@ export function lexicalScores(items, query) {
         const df = documentFrequency.get(token) ?? 0;
         return Math.log(1 + (total - df + 0.5) / (df + 0.5));
     };
-    const denominator = queryTokens.reduce((sum, token) => sum + idf(token), 0) || 1;
+    // 分母只算库里真有的词：查询里多带一个生词时，以前会把所有分数按比例压小，
+    // 甚至让「只字未提」的图拿到非零分（df=0 的词仍在分母里）。
+    const denominator = queryTokens.reduce((sum, token) => (documentFrequency.has(token) ? sum + idf(token) : sum), 0) || 1;
     for (const doc of docs) {
         let sum = 0;
         for (const token of queryTokens) {
@@ -393,17 +515,32 @@ export function lexicalScores(items, query) {
     return scores;
 }
 
-/** 标签精确/包含匹配分（0 / 0.6 / 1）：用于「搜一个标签」这种最常用的动作。 */
+/**
+ * 标签匹配分（0..1）：用于「搜一个标签」这种最常用的动作。
+ *
+ * 多词查询按词分别比：以前拿整串 "傍晚 城市" 去和每个标签比，图库里没有哪个
+ * 标签恰好等于整串，于是所有候选都恒得 0.6（包含关系），标签信号等于没有区分度。
+ * 现在每个词各自取最佳（精确 1 / 包含 0.6），总分 = 0.6 × 命中率 + 0.4 × 精确率。
+ */
 export function tagScoreOf(item, query) {
-    const wanted = asText(query).trim().toLowerCase();
-    if (wanted === '') return 0;
+    const tokens = asText(query).trim().toLowerCase().split(/\s+/).filter((token) => token !== '');
+    if (tokens.length === 0) return 0;
     const tags = [
         ...(item?.manual?.tags ?? []),
         ...(item?.aesthetic?.tags ?? []),
-    ].map((tag) => asText(tag).toLowerCase());
-    if (tags.includes(wanted)) return 1;
-    if (tags.some((tag) => tag.includes(wanted) || wanted.includes(tag))) return 0.6;
-    return 0;
+    ].map((tag) => asText(tag).toLowerCase()).filter((tag) => tag !== '');
+    let matched = 0;
+    let exact = 0;
+    for (const token of tokens) {
+        if (tags.includes(token)) {
+            matched += 1;
+            exact += 1;
+        } else if (tags.some((tag) => tag.includes(token) || token.includes(tag))) {
+            matched += 1;
+        }
+    }
+    if (matched === 0) return 0;
+    return Math.min(1, 0.6 * (matched / tokens.length) + 0.4 * (exact / tokens.length));
 }
 
 function summarize(item, extra = {}) {
@@ -416,9 +553,12 @@ function summarize(item, extra = {}) {
         description: cleanText(manual.description, MAX_DESCRIPTION_CHARS) || cleanText(aesthetic?.summary, SUMMARY_MAX),
         bytes: item.facts?.bytes ?? 0,
         mediaType: item.facts?.mediaType ?? '',
+        ext: item.facts?.ext ?? '',
+        convertedFrom: item.facts?.convertedFrom ?? '',
         width: item.facts?.width ?? null,
         height: item.facts?.height ?? null,
         addedAt: item.facts?.addedAt ?? item.createdAt ?? '',
+        original: item.original ?? '',
         thumb: item.thumb ?? null,
         category: manual.category ?? '',
         folder: manual.folder ?? '',
@@ -504,6 +644,7 @@ function galleryStoreFor(root) {
  * @param {string} [options.cwd] 相对路径的基准与会话工作目录
  * @param {string[]} [options.roots] 允许导入图片的信任根（缺省 cwd 与图库目录）
  * @param {Function|null} [options.thumbnailer] 缩略图生成器；传 null 表示明确不生成
+ * @param {Function|null} [options.jpegConverter] AVIF / HEIC 入库时转 JPEG 的转换器；传 null 表示保留原格式
  * @param {object} [options.config] 图库配置（文本向量 / 图片向量 / 视觉通道）
  */
 export function createGallery(options = {}) {
@@ -518,8 +659,21 @@ export function createGallery(options = {}) {
     const fetchImpl = options.fetchImpl ?? globalThis.fetch;
     const env = options.env ?? process.env;
     const thumbnailer = options.thumbnailer === undefined
-        ? createPillowThumbnailer(options.pillow ?? {})
+        // 默认 Pillow + ffmpeg 互补：AVIF 这类 Pillow 读不了的格式交给 ffmpeg，
+        // 没有 Pillow 的机器也还能用 ffmpeg 出缩略图（第一百二十三轮）。
+        ? createGalleryThumbnailer({
+            pillow: options.pillow ?? {},
+            ffmpeg: typeof options.ffmpeg === 'string' ? { ffmpeg: options.ffmpeg } : (options.ffmpeg ?? {}),
+        })
         : options.thumbnailer;
+    // 入库转 JPEG 默认用 ffmpeg；没有 ffmpeg 时转不动就保留原格式（AVIF 仍能入库，
+    // 只是没有缩略图、浏览器预览也要看浏览器支不支持）。测试可传 null 保留 AVIF 语义。
+    const jpegConverter = options.jpegConverter === undefined
+        ? createFfmpegJpegConverter({
+            ffmpeg: typeof options.ffmpeg === 'string' ? options.ffmpeg : (options.ffmpeg?.ffmpeg ?? undefined),
+            ...(options.convert ?? {}),
+        })
+        : options.jpegConverter;
     let config = normalizeGalleryConfig(options.config ?? {});
     let lastThumbError = '';
     let state = null;
@@ -740,7 +894,10 @@ export function createGallery(options = {}) {
         adoptState(store.state);
         state.updatedAt = now();
         try {
-            await writeAtomic(paths.manifest, JSON.stringify(state, null, 2));
+            // 紧凑写，而不是 2 空格缩进：manifest 是机器读的状态文件，一万张图的
+            // pretty 输出约 22 MB，每次入库都要整份重写（实测 800 ms 级）。紧凑没有
+            // 信息损失，体积与 stringify 时间都少三成左右。要人读可以用 jq / node -e。
+            await writeAtomic(paths.manifest, JSON.stringify(state));
         } catch (error) {
             // 写失败时内存里的 state 已经改过；不能让下一次读继续拿这份
             // 「磁盘上不存在」的快照，清掉缓存强制从磁盘重读。
@@ -992,14 +1149,18 @@ export function createGallery(options = {}) {
         }
         const sniffed = sniffImageBytes(bytes);
         if (sniffed === undefined) {
+            // 认得出是 HEIC/HEIF 的要有专门的原因：笼统说「不是位图」会让人以为文件坏了。
+            const refused = sniffUnsupportedImage(bytes);
             return {
                 ok: false,
                 code: 'unsupported',
-                error: '不是认得的位图（只按魔数认 PNG / JPEG / GIF / WebP；SVG、TIFF、BMP 不入库）。',
+                error: refused === undefined
+                    ? '不是认得的位图（只按魔数认 PNG / JPEG / GIF / WebP / AVIF；SVG、TIFF、BMP 不入库）。'
+                    : refused.reason,
             };
         }
-        const width = Number.isFinite(sniffed.width) ? sniffed.width : null;
-        const height = Number.isFinite(sniffed.height) ? sniffed.height : null;
+        let width = Number.isFinite(sniffed.width) ? sniffed.width : null;
+        let height = Number.isFinite(sniffed.height) ? sniffed.height : null;
         if (width !== null && height !== null && width * height > MAX_PIXELS) {
             return {
                 ok: false,
@@ -1010,16 +1171,93 @@ export function createGallery(options = {}) {
         const folder = folderPathOf(meta.folder);
         if (!folder.ok) return { ok: false, code: 'bad-folder', error: folder.error };
         const sha = hashBytes(bytes);
-        const originalRel = 'originals/' + sha + '.' + sniffed.ext;
         const thumbRel = 'thumbs/' + sha + '.jpg';
+        // 先查重再生成缩略图：内容哈希一样的图必然已入库，白做一次缩略图在 1 万张
+        // 的图库里实测白付 587 ms（缩略图要落盘、可能要拉起 Pillow 进程）。
+        // 锁内仍会再查一次：两个进程同时传同一张时，这里的读可能还没看到对方。
+        let looksDuplicate = false;
+        try {
+            await loadState();
+            looksDuplicate = state.items[sha] !== undefined;
+        } catch {
+            // 预检失败不影响入库：真正的一致性检查在写锁里。
+        }
+        if (looksDuplicate) {
+            // 命中预检也走一次写锁：锁被别的进程占着时，口径必须与写入路径一致
+            // （返回 lock-timeout，路由层给 503），而不是「反正没写，直接 200」。
+            const graceful = await withWriteLock(async () => {
+                await loadState(true);
+                const existing = state.items[sha];
+                if (existing === undefined) return null;
+                return {
+                    ok: true,
+                    added: false,
+                    duplicate: true,
+                    item: summarize(existing),
+                    note: '同内容图片已存在（内容哈希相同），没有重复保存。',
+                };
+            });
+            // null = 拿锁后它已经不在了（另一个进程刚删掉）；落回正常入库流程。
+            if (graceful !== null) return graceful;
+        }
         const tempSuffix = process.pid + '-' + randomUUID();
-        const sourceTmp = join(root, '.thumb-source-' + sha + '-' + tempSuffix + '.' + sniffed.ext);
+        // 临时文件统一登记：转换源 / 转换产物 / 缩略图源 / 缩略图产物都要清，
+        // 缩略图改名成功后原路径已不存在，unlink 失败可以忽略。
+        const tempPaths = [];
+        const cleanupTemps = async () => {
+            for (const tempPath of tempPaths) {
+                try {
+                    await unlink(tempPath);
+                } catch {
+                    // 临时文件可能已经不存在，或已经 rename 成正式缩略图。
+                }
+            }
+        };
+        let sourceTmp = '';
         const thumbTmp = join(paths.thumbs, sha + '.jpg.tmp-' + tempSuffix);
+        tempPaths.push(thumbTmp);
+        let finalBytes = bytes;
+        let finalSniff = sniffed;
+        let convertedFrom = '';
+        let originalRel = 'originals/' + sha + '.' + sniffed.ext;
         let thumb = { ok: false, reason: '没有配置缩略图生成器（Pillow 不可用）。' };
         try {
             await ensureDirs();
+            // AVIF 入库即转 JPEG：浏览器、Pillow、视觉端点都只面对 JPEG，后续
+            // 缩略图与以图搜图不会再因为「Pillow 没有 AVIF 解码」掉一条腿。
+            // 转不动（没装 ffmpeg / 文件损坏）就保留 AVIF 入库，绝不因为转格式失败而拒收。
+            if (sniffed.ext === 'avif' && typeof jpegConverter === 'function') {
+                const convertSource = join(root, '.convert-source-' + sha + '-' + tempSuffix + '.avif');
+                const convertTarget = join(root, '.convert-target-' + sha + '-' + tempSuffix + '.jpg');
+                tempPaths.push(convertSource, convertTarget);
+                try {
+                    await writeFile(convertSource, bytes);
+                    const converted = await jpegConverter({ sourcePath: convertSource, targetPath: convertTarget });
+                    if (converted?.ok === true) {
+                        const jpegBytes = await readFile(convertTarget);
+                        const jpegSniff = sniffImageBytes(jpegBytes);
+                        if (jpegSniff !== undefined && jpegSniff.mime === 'image/jpeg' && jpegBytes.length <= maxBytes) {
+                            finalBytes = jpegBytes;
+                            finalSniff = jpegSniff;
+                            convertedFrom = sniffed.mime;
+                        }
+                    }
+                } catch {
+                    // 保留 AVIF：入库成功比格式统一更重要，回执里 thumb 失败会说明原因。
+                }
+            }
+            width = Number.isFinite(finalSniff.width) ? finalSniff.width : null;
+            height = Number.isFinite(finalSniff.height) ? finalSniff.height : null;
+            if (width !== null && height !== null && width * height > MAX_PIXELS) {
+                const reason = '图片解码后 ' + width + '×' + height + ' 像素，超过上限 ' + MAX_PIXELS + ' 像素。';
+                await cleanupTemps();
+                return { ok: false, code: 'too-many-pixels', error: reason };
+            }
+            originalRel = 'originals/' + sha + '.' + finalSniff.ext;
+            sourceTmp = join(root, '.thumb-source-' + sha + '-' + tempSuffix + '.' + finalSniff.ext);
+            tempPaths.push(sourceTmp);
             if (typeof thumbnailer === 'function') {
-                await writeFile(sourceTmp, bytes);
+                await writeFile(sourceTmp, finalBytes);
                 // 缩略图生成可能很慢（Pillow 默认上限 30s），必须在 manifest 锁外做，
                 // 否则会占着跨进程锁让别的上传等到 lock-timeout。
                 thumb = await makeThumb(sourceTmp, thumbTmp);
@@ -1029,15 +1267,6 @@ export function createGallery(options = {}) {
             thumb = { ok: false, reason: '缩略图准备失败：' + (error?.message ?? String(error)) };
             lastThumbError = thumb.reason;
         }
-        const cleanupTemps = async () => {
-            for (const tempPath of [sourceTmp, thumbTmp]) {
-                try {
-                    await unlink(tempPath);
-                } catch {
-                    // 临时文件可能已经不存在，或已经 rename 成正式缩略图。
-                }
-            }
-        };
         try {
             return await withWriteLock(async () => {
                 await loadState(true);
@@ -1054,7 +1283,7 @@ export function createGallery(options = {}) {
                     };
                 }
                 try {
-                    await writeAtomic(join(root, originalRel), bytes);
+                    await writeAtomic(join(root, originalRel), finalBytes);
                 } catch (error) {
                     await cleanupTemps();
                     return {
@@ -1077,13 +1306,14 @@ export function createGallery(options = {}) {
                     version: GALLERY_VERSION,
                     facts: {
                         sha256: sha,
-                        bytes: bytes.length,
-                        mediaType: sniffed.mime,
-                        ext: sniffed.ext,
+                        bytes: finalBytes.length,
+                        mediaType: finalSniff.mime,
+                        ext: finalSniff.ext,
                         width,
                         height,
                         addedAt: now(),
                         origin: sanitizeOrigin(meta.origin),
+                        ...(convertedFrom === '' ? {} : { convertedFrom }),
                     },
                     original: originalRel,
                     thumb: thumbStored ? thumbRel : null,
@@ -1167,8 +1397,12 @@ export function createGallery(options = {}) {
         await loadState();
         const items = Object.values(state.items).filter((item) => matchesFilters(item, filter));
         items.sort((left, right) => asText(right.facts?.addedAt).localeCompare(asText(left.facts?.addedAt)));
-        const offset = Number.isFinite(filter.offset) ? Math.max(0, Math.trunc(filter.offset)) : 0;
         const limit = Number.isFinite(filter.limit) ? Math.min(500, Math.max(1, Math.trunc(filter.limit))) : 200;
+        const wanted = Number.isFinite(filter.offset) ? Math.max(0, Math.trunc(filter.offset)) : 0;
+        // 删掉末页最后一张后 offset 可能越界：像 KB 分页一样回拉到最后一个合法页，
+        // 否则界面上会变成「共 N 张但这一页空白」。
+        const maxOffset = items.length === 0 ? 0 : Math.floor((items.length - 1) / limit) * limit;
+        const offset = Math.min(wanted, maxOffset);
         return {
             ok: true,
             total: items.length,
@@ -1252,6 +1486,7 @@ export function createGallery(options = {}) {
                     }
                 }
             } catch { /* 向量目录可能还没建 */ }
+            dropCachedVectors(item.id);
             return { ok: true, removed: item.id };
         });
     }
@@ -1260,16 +1495,72 @@ export function createGallery(options = {}) {
         return join(paths.vectors, kind, key, id + '.json');
     }
 
+    /**
+     * 向量小文件的进程内缓存。
+     *
+     * 检索要按候选逐张读 vectors/<kind>/<key>/<id>.json：一次查 300 张、两路向量就是
+     * 600 次 JSON 读盘（实测单次检索 600–700 ms，几乎全耗在这里）。向量是**派生缓存**，
+     * 模型/维度/正文哈希任一变化都会换 key 或写明 hash，读旧值不会算错；写入口
+     * （writeVector / remove）会同步刷新，因此进程内缓存没有陈旧窗口。
+     * 上限按条数控制（宽 4096），命中即前移（LRU），避免图库很大时把内存吃满。
+     */
+    // 缓存键必须带 root：同一个进程里可能有多个图库实例（测试、不同工作区），
+    // 内容相同的图会得到同一个 id，不带 root 就会把另一个库的向量当自己的。
+    function vectorCacheKey(kind, key, id) {
+        return root + '\u0000' + kind + '\u0000' + key + '\u0000' + id;
+    }
+
     async function readVector(kind, key, id) {
-        try {
-            return JSON.parse(await readFile(await vectorPath(kind, key, id), 'utf8'));
-        } catch {
-            return null;
+        const cacheKey = vectorCacheKey(kind, key, id);
+        if (VECTOR_CACHE.has(cacheKey)) {
+            const hit = VECTOR_CACHE.get(cacheKey);
+            VECTOR_CACHE.delete(cacheKey);
+            VECTOR_CACHE.set(cacheKey, hit);
+            return hit;
         }
+        let value = null;
+        try {
+            value = JSON.parse(await readFile(await vectorPath(kind, key, id), 'utf8'));
+        } catch {
+            value = null;
+        }
+        cacheVector(cacheKey, value);
+        return value;
     }
 
     async function writeVector(kind, key, id, payload) {
         await writeAtomic(await vectorPath(kind, key, id), JSON.stringify(payload));
+        cacheVector(vectorCacheKey(kind, key, id), payload);
+    }
+
+    /** 一次检索要读成百上千份向量：并发读盘（上限 32）比逐个 await 快一个量级。 */
+    async function readVectors(kind, key, items) {
+        const out = new Array(items.length);
+        let at = 0;
+        const workers = new Array(Math.min(32, items.length)).fill(null).map(async () => {
+            for (;;) {
+                const index = at;
+                at += 1;
+                if (index >= items.length) return;
+                out[index] = await readVector(kind, key, items[index].id);
+            }
+        });
+        await Promise.all(workers);
+        return out;
+    }
+
+    function cacheVector(cacheKey, value) {
+        if (VECTOR_CACHE.has(cacheKey)) VECTOR_CACHE.delete(cacheKey);
+        VECTOR_CACHE.set(cacheKey, value);
+        while (VECTOR_CACHE.size > VECTOR_CACHE_MAX) VECTOR_CACHE.delete(VECTOR_CACHE.keys().next().value);
+    }
+
+    /** 图片被删/重写：把它在所有空间里的缓存条目一并丢掉。 */
+    function dropCachedVectors(id) {
+        const suffix = '\u0000' + id;
+        for (const key of [...VECTOR_CACHE.keys()]) {
+            if (key.endsWith(suffix)) VECTOR_CACHE.delete(key);
+        }
     }
 
     async function readProbe() {
@@ -1329,17 +1620,19 @@ export function createGallery(options = {}) {
         const knownKey = modelHint !== '' && dimHint > 0 ? textVectorKey(modelHint, dimHint) : null;
         const work = [];
         let skipped = 0;
-        for (const item of items) {
+        // 校验缓存也走并发批量读：2000 张图逐个 await readVector 实测 1701 ms，
+        // 批量读（32 个 worker）只要 237 ms。
+        const cachedAll = !force && knownKey !== null ? await readVectors('text', knownKey, items) : null;
+        for (let at = 0; at < items.length; at += 1) {
+            const item = items[at];
             const text = documentTextOf(item);
             if (text === '') {
                 skipped += 1;
                 continue;
             }
             const textHash = sha256Hex(text);
-            if (!force && knownKey !== null) {
-                const cached = await readVector('text', knownKey, item.id);
-                if (cached !== null && cached.textHash === textHash && cached.vector?.length === dimHint) continue;
-            }
+            const cached = cachedAll === null ? null : cachedAll[at];
+            if (cached !== null && cached.textHash === textHash && cached.vector?.length === dimHint) continue;
             work.push({ item, text, textHash });
         }
         if (work.length === 0) {
@@ -1442,10 +1735,12 @@ export function createGallery(options = {}) {
         }
         const width = item.facts?.width;
         const height = item.facts?.height;
+        const mediaType = String(item.facts?.mediaType || 'image/png');
+        const mediaSafe = modelImageMediaSafe(mediaType);
         const tooManyPixels = Number.isFinite(limits.pixels) && Number.isFinite(width) && Number.isFinite(height)
             && width * height > limits.pixels;
-        if (bytes.length <= limits.bytes && !tooManyPixels) {
-            return { ok: true, image: { bytes, mediaType: item.facts.mediaType } };
+        if (mediaSafe && bytes.length <= limits.bytes && !tooManyPixels) {
+            return { ok: true, image: { bytes, mediaType } };
         }
         if (typeof item.thumb === 'string' && item.thumb !== '') {
             try {
@@ -1457,9 +1752,11 @@ export function createGallery(options = {}) {
                 // 缩略图读不到就按下面的明确失败处理。
             }
         }
-        const why = tooManyPixels
-            ? '像素 ' + width + '×' + height + ' 超过当前通道上限 ' + limits.pixels
-            : bytes.length + ' 字节超过当前通道单图上限 ' + limits.bytes;
+        const why = !mediaSafe
+            ? '格式 ' + mediaType + ' 不在当前通道接受的 PNG / JPEG / WebP 里'
+            : tooManyPixels
+                ? '像素 ' + width + '×' + height + ' 超过当前通道上限 ' + limits.pixels
+                : bytes.length + ' 字节超过当前通道单图上限 ' + limits.bytes;
         return {
             ok: false,
             error: '这张图' + why + '，且没有可用缩略图可降采样；没有生成图片向量。',
@@ -1619,16 +1916,33 @@ export function createGallery(options = {}) {
         }
         const ready = visionReady(config.vision);
         if (!ready.ok) return { ok: false, code: ready.code, error: ready.error };
+        const originalMedia = String(item.facts.mediaType || '');
         let bytes;
+        let mediaType = originalMedia;
+        let viaThumb = false;
         try {
-            bytes = await readFile(join(root, item.original));
+            if (modelImageMediaSafe(originalMedia)) {
+                bytes = await readFile(join(root, item.original));
+            } else if (typeof item.thumb === 'string' && item.thumb !== '') {
+                // AVIF / BMP / ICO 这类原图很多视觉端点不收：有 JPEG 缩略图就用缩略图，
+                // 既避免一次注定失败的调用，也不让「图片已入库」变成「永远没有描述」。
+                bytes = await readFile(join(root, item.thumb));
+                mediaType = 'image/jpeg';
+                viaThumb = true;
+            } else {
+                return {
+                    ok: false,
+                    code: 'unsupported-media',
+                    error: '这张图是 ' + (originalMedia || '未知格式') + '，视觉模型通常只收 PNG / JPEG / WebP；本机也没有能转出 JPEG 缩略图的解码器（Pillow 与 ffmpeg 都读不了这个格式）。先转成 JPEG 再上传，或安装 ffmpeg / 给 Pillow 装对应插件。',
+                };
+            }
         } catch (error) {
-            return { ok: false, code: 'unreadable', error: '原图读不到：' + (error?.message ?? String(error)) };
+            return { ok: false, code: 'unreadable', error: (viaThumb ? '缩略图读不到：' : '原图读不到：') + (error?.message ?? String(error)) };
         }
         const result = await describeImage({
             config: config.vision,
             bytes,
-            mediaType: item.facts.mediaType,
+            mediaType,
             host: options.host ?? null,
             fetchImpl,
             env,
@@ -1655,13 +1969,19 @@ export function createGallery(options = {}) {
             promptVersion: GALLERY_PROMPT_VERSION,
             generatedAt: now(),
         });
+        // 描述/标签变了，缓存里的文本向量对应的旧描述已经过期：顺手清掉（下次索引
+        // 会按新文本重算；不清也不会被误用 —— 命中校验比 textHash，但白占内存）。
+        dropCachedVectors(item.id);
         return {
             ok: true,
             item: stored.item,
             aesthetic: stored.item.aesthetic,
-            note: result.modalitiesKnown === false
-                ? '模型没有声明是否支持图片输入（inputModalities 缺失），这次调用成功了，但能力未经声明确认。'
-                : '',
+            note: [
+                viaThumb ? '原图是 ' + originalMedia + '，这次改用 JPEG 缩略图送视觉模型。' : '',
+                result.modalitiesKnown === false
+                    ? '模型没有声明是否支持图片输入（inputModalities 缺失），这次调用成功了，但能力未经声明确认。'
+                    : '',
+            ].filter((line) => line !== '').join(' '),
         };
     }
 
@@ -1727,6 +2047,8 @@ export function createGallery(options = {}) {
         const imageId = asText(params.imageId ?? params.image).trim().toLowerCase();
         const allowUpload = params.allowUpload === true;
         const weights = { ...DEFAULT_WEIGHTS, ...(params.weights ?? {}) };
+        const limit = Number.isFinite(params.limit) ? Math.min(200, Math.max(1, Math.trunc(params.limit))) : 30;
+        const wantedOffset = Number.isFinite(params.offset) ? Math.max(0, Math.trunc(params.offset)) : 0;
         const all = Object.values(state.items);
         let candidates = all.filter((item) => matchesFilters(item, params));
         let queryImage = null;
@@ -1757,7 +2079,31 @@ export function createGallery(options = {}) {
             reports.tag = { used: false, reason: '没有查询词。' };
         }
 
-        if (query !== '' && cfg.textEmbedding.mode !== 'off' && candidates.length > 0) {
+        // 两段式候选（第一百一十二轮）：词法与标签都是「语料内的」信号，先在内存里排一遍，
+        // 把要读盘 / 可能要发请求的向量阶段收窄到前 K 张；1 万张图的图库以前每个向量
+        // 信号都要读全量向量（实测 5.1 s），而排序真正需要的只是头部。
+        // 词法与标签全零（纯语义查询 / 查询词全是生词）时不截断 —— 那种查询只能靠向量。
+        let vectorCandidates = candidates;
+        let vectorTruncated = false;
+        const cheapSignals = signals.filter((signal) => signal.name === 'lexical' || signal.name === 'tag');
+        const cheapWeight = cheapSignals.reduce((sum, signal) => sum + signal.weight, 0);
+        if (cheapSignals.length > 0 && cheapWeight > 0 && candidates.length > 0) {
+            const pre = candidates.map((item) => ({
+                item,
+                score: cheapSignals.reduce((sum, signal) => sum + (signal.scores.get(item.id) ?? 0) * signal.weight, 0) / cheapWeight,
+            })).filter((entry) => entry.score > 0);
+            const keep = Math.max(200, limit * 5);
+            if (pre.length > keep) {
+                pre.sort((left, right) => right.score - left.score
+                    || asText(right.item.facts?.addedAt).localeCompare(asText(left.item.facts?.addedAt)));
+                vectorCandidates = pre.slice(0, keep).map((entry) => entry.item);
+                vectorTruncated = true;
+            }
+        }
+
+        // 权重为 0 的信号不参与融合，也不该为它去算向量（远端模型还可能计费）。
+        const textVectorWeight = Number(weights.textVector) || 0;
+        if (query !== '' && cfg.textEmbedding.mode !== 'off' && vectorCandidates.length > 0 && textVectorWeight > 0) {
             const remoteText = canUseRemoteEmbedding(cfg.textEmbedding);
             const textAllowed = allowUpload === true;
             const textCfg = remoteText && !textAllowed ? { ...cfg.textEmbedding, mode: 'local' } : cfg.textEmbedding;
@@ -1771,8 +2117,11 @@ export function createGallery(options = {}) {
                 const key = dim > 0 ? textVectorKey(model, dim) : '';
                 const scores = new Map();
                 let covered = 0;
-                for (const item of candidates) {
-                    const cached = key === '' ? null : await readVector('text', key, item.id);
+                // 一次并发取回整批向量：逐个 await 会把「检索」拖成 N 次读盘。
+                const cachedVectors = key === '' ? vectorCandidates.map(() => null) : await readVectors('text', key, vectorCandidates);
+                for (let at = 0; at < vectorCandidates.length; at += 1) {
+                    const item = vectorCandidates[at];
+                    const cached = cachedVectors[at];
                     const textHash = documentHashOf(item);
                     if (cached !== null && cached.textHash === textHash && cached.vector?.length === dim) {
                         scores.set(item.id, Math.max(0, cosineSimilarity(vector, asVector(cached.vector))));
@@ -1782,7 +2131,7 @@ export function createGallery(options = {}) {
                     }
                 }
                 const usable = covered > 0;
-                if (usable) signals.push({ name: 'textVector', weight: Number(weights.textVector) || 0, scores });
+                if (usable) signals.push({ name: 'textVector', weight: textVectorWeight, scores });
                 reports.textVector = {
                     used: usable,
                     model,
@@ -1790,7 +2139,8 @@ export function createGallery(options = {}) {
                     mode: embedded.mode,
                     degraded: embedded.degraded === true,
                     covered,
-                    total: candidates.length,
+                    total: vectorCandidates.length,
+                    ...(vectorTruncated ? { prefilteredFrom: candidates.length } : {}),
                     note: !usable
                         ? (remoteText && !textAllowed
                             ? '远端文本向量需要显式 allowUpload:true；这次用本地哈希向量，本地还没有缓存（先索引）。'
@@ -1805,11 +2155,16 @@ export function createGallery(options = {}) {
                 };
             }
         } else {
-            reports.textVector = { used: false, reason: cfg.textEmbedding.mode === 'off' ? '文本向量在设置里关掉了。' : '没有查询词或没有候选。' };
+            reports.textVector = { used: false, reason: cfg.textEmbedding.mode === 'off'
+                ? '文本向量在设置里关掉了。'
+                : textVectorWeight <= 0
+                    ? '文本向量权重为 0（配置里被关掉或权重传了 0），这次不算这条信号。'
+                    : '没有查询词或没有候选。' };
         }
 
         let probe = null;
-        if (query !== '' && candidates.length > 0) {
+        const imageTextWeight = Number(weights.imageText) || 0;
+        if (query !== '' && vectorCandidates.length > 0 && imageTextWeight > 0) {
             const ready = imageEmbeddingReady(cfg.imageEmbedding);
             probe = ready.ok ? await readProbe() : null;
             if (!ready.ok) {
@@ -1834,8 +2189,10 @@ export function createGallery(options = {}) {
                     const key = imageVectorKey(cfg.imageEmbedding, probe.dim);
                     const scores = new Map();
                     let covered = 0;
-                    for (const item of candidates) {
-                        const cached = await readVector('image', key, item.id);
+                    const cachedVectors = await readVectors('image', key, vectorCandidates);
+                    for (let at = 0; at < vectorCandidates.length; at += 1) {
+                        const item = vectorCandidates[at];
+                        const cached = cachedVectors[at];
                         if (cached !== null && cached.dim === probe.dim && cached.vector?.length === probe.dim) {
                             scores.set(item.id, Math.max(0, cosineSimilarity(result.vectors[0], asVector(cached.vector))));
                             covered += 1;
@@ -1844,7 +2201,7 @@ export function createGallery(options = {}) {
                         }
                     }
                     if (covered > 0) {
-                        signals.push({ name: 'imageText', weight: Number(weights.imageText) || 0, scores });
+                        signals.push({ name: 'imageText', weight: imageTextWeight, scores });
                     }
                     reports.imageText = {
                         used: covered > 0,
@@ -1852,7 +2209,8 @@ export function createGallery(options = {}) {
                         model: cfg.imageEmbedding.model,
                         dim: probe.dim,
                         covered,
-                        total: candidates.length,
+                        total: vectorCandidates.length,
+                        ...(vectorTruncated ? { prefilteredFrom: candidates.length } : {}),
                         note: covered > 0
                             ? '文字查询与图片向量在同一多模态空间里比较。'
                             : '还没有图片向量：先向量化（需要显式 allowUpload）。',
@@ -1860,10 +2218,19 @@ export function createGallery(options = {}) {
                 }
             }
         } else {
-            reports.imageText = { used: false, reason: '没有查询词或没有候选。' };
+            reports.imageText = { used: false, reason: imageTextWeight <= 0
+                ? '图文对齐权重为 0，这次不算这条信号（也不会把查询词发给图文端点）。'
+                : '没有查询词或没有候选。' };
         }
 
-        if (queryImage !== null) {
+        // imageImage 是独立信号；老配置只写 imageText 权重时沿用旧值，
+        // 避免升级后以图搜图的排序突然换一套权重。
+        const imageImageWeight = params.weights?.imageImage !== undefined
+            ? Number(params.weights.imageImage) || 0
+            : params.weights?.imageText !== undefined
+                ? Number(params.weights.imageText) || 0
+                : DEFAULT_WEIGHTS.imageImage;
+        if (queryImage !== null && imageImageWeight > 0) {
             const ready = imageEmbeddingReady(cfg.imageEmbedding);
             probe = probe ?? (ready.ok ? await readProbe() : null);
             if (!ready.ok) {
@@ -1872,7 +2239,7 @@ export function createGallery(options = {}) {
                 reports.imageImage = { used: false, reason: '多模态端点还没通过探针，以图搜图信号跳过。' };
             } else if (allowUpload !== true) {
                 reports.imageImage = { used: false, reason: '以图搜图会把查询图发给多模态端点（可能计费）。确认后传 allowUpload:true。' };
-            } else if (candidates.length === 0) {
+            } else if (vectorCandidates.length === 0) {
                 reports.imageImage = { used: false, reason: '图库里还没有其它候选图（查询图本身不计入结果）。' };
             } else {
                 const embedder = createImageEmbedder(cfg.imageEmbedding, { fetchImpl, env });
@@ -1889,8 +2256,10 @@ export function createGallery(options = {}) {
                         const key = imageVectorKey(cfg.imageEmbedding, probe.dim);
                         const scores = new Map();
                         let covered = 0;
-                        for (const item of candidates) {
-                            const cached = await readVector('image', key, item.id);
+                        const cachedVectors = await readVectors('image', key, vectorCandidates);
+                        for (let at = 0; at < vectorCandidates.length; at += 1) {
+                            const item = vectorCandidates[at];
+                            const cached = cachedVectors[at];
                             if (cached !== null && cached.dim === probe.dim && cached.vector?.length === probe.dim) {
                                 scores.set(item.id, Math.max(0, cosineSimilarity(result.vectors[0], asVector(cached.vector))));
                                 covered += 1;
@@ -1898,43 +2267,35 @@ export function createGallery(options = {}) {
                                 scores.set(item.id, 0);
                             }
                         }
-                        // imageImage 是独立信号；老配置只写 imageText 权重时沿用旧值，
-                        // 避免升级后以图搜图的排序突然换一套权重。
-                        const imageImageWeight = params.weights?.imageImage !== undefined
-                            ? Number(params.weights.imageImage) || 0
-                            : params.weights?.imageText !== undefined
-                                ? Number(params.weights.imageText) || 0
-                                : DEFAULT_WEIGHTS.imageImage;
                         if (covered > 0) signals.push({ name: 'imageImage', weight: imageImageWeight, scores });
                         reports.imageImage = {
                             used: covered > 0,
                             dim: probe.dim,
                             covered,
-                            total: candidates.length,
+                            total: vectorCandidates.length,
+                            ...(vectorTruncated ? { prefilteredFrom: candidates.length } : {}),
                             note: covered > 0 ? '以图搜图：查询图与候选图在同一多模态空间里比较。' : '还没有候选图片向量。',
                         };
                     }
                 }
             }
         } else {
-            reports.imageImage = { used: false, reason: '没有提供图库内的查询图。' };
+            reports.imageImage = { used: false, reason: queryImage !== null && imageImageWeight <= 0
+                ? '以图搜图权重为 0，这次不算这条信号（也不会把查询图发给图文端点）。'
+                : '没有提供图库内的查询图。' };
         }
 
         const active = signals.filter((signal) => signal.weight > 0);
         const denominator = active.reduce((sum, signal) => sum + signal.weight, 0) || 1;
+        // 分项分数（parts）只为最终返回的那几条算：1 万张图时对全量候选逐条拼对象
+        // 纯属浪费，而 parts 本来就只出现在结果里。
         const scored = candidates.map((item) => {
-            const parts = {};
             let sum = 0;
-            for (const signal of active) {
-                const value = signal.scores.get(item.id) ?? 0;
-                parts[signal.name] = Number(value.toFixed(4));
-                sum += value * signal.weight;
-            }
-            return { item, score: sum / denominator, parts };
+            for (const signal of active) sum += (signal.scores.get(item.id) ?? 0) * signal.weight;
+            return { item, score: sum / denominator };
         });
         scored.sort((left, right) => right.score - left.score
             || asText(right.item.facts?.addedAt).localeCompare(asText(left.item.facts?.addedAt)));
-        const limit = Number.isFinite(params.limit) ? Math.min(200, Math.max(1, Math.trunc(params.limit))) : 30;
         const queryActive = query !== '' || queryImage !== null;
         // 有查询词（或查询图）时只保留真正有信号的候选。零分条目是「没命中」，
         // 不是「相似度为 0 的命中」：把它们一起返回会让客户端永远进不了空态，
@@ -1944,28 +2305,75 @@ export function createGallery(options = {}) {
         // 无结果的检索看起来仍然搜到了东西。只保留正分候选；只有硬过滤
         // （标签 / 分类 / 收藏）没有查询条件时才完整返回过滤结果。
         const matched = queryActive ? scored.filter((entry) => entry.score > 0) : scored;
+        // 空库 / 筛选后无候选 / 有候选但零命中，这三种空结果的可操作下一步完全不同：
+        // 把库内总量与候选数一起回给调用方，工具和面板才不用猜（第一百二十三轮）。
+        const library = {
+            total: all.length,
+            candidates: candidates.length,
+            filteredOut: all.length - candidates.length,
+            queryActive,
+            matched: matched.length,
+        };
+        const reason = matched.length > 0
+            ? ''
+            : all.length === 0
+                ? 'empty-library'
+                : candidates.length === 0
+                    ? 'no-candidates'
+                    : queryActive
+                        ? 'no-match'
+                        : '';
+        const maxOffset = matched.length === 0 ? 0 : Math.floor((matched.length - 1) / limit) * limit;
+        const offset = Math.min(wantedOffset, maxOffset);
         return {
             ok: true,
             query,
             imageId: queryImage?.id ?? '',
             total: matched.length,
+            offset,
             limit,
-            reason: queryActive && matched.length === 0 ? 'no-match' : '',
+            reason,
+            library,
             signals: reports,
             activeSignals: active.map((signal) => signal.name),
-            items: matched.slice(0, limit).map((entry) => summarize(entry.item, {
-                score: Number(entry.score.toFixed(4)),
-                parts: entry.parts,
-                ...(queryActive ? {} : { score: null, parts: {} }),
-            })),
-            notes: buildSearchNotes({ reports, signals, queryActive, matched: matched.length }),
+            items: matched.slice(offset, offset + limit).map((entry) => {
+                const parts = {};
+                if (queryActive) {
+                    for (const signal of active) {
+                        parts[signal.name] = Number((signal.scores.get(entry.item.id) ?? 0).toFixed(4));
+                    }
+                }
+                return summarize(entry.item, {
+                    score: Number(entry.score.toFixed(4)),
+                    parts,
+                    ...(queryActive ? {} : { score: null }),
+                });
+            }),
+            notes: buildSearchNotes({ reports, signals, queryActive, matched: matched.length, library }),
         };
     }
 
-    function buildSearchNotes({ reports, signals, queryActive, matched = 0 }) {
+    function buildSearchNotes({ reports, signals, queryActive, matched = 0, library = null }) {
         const notes = [];
-        if (!queryActive) return ['没有查询词也没有查询图：按入库时间列最近图片。'];
-        if (matched === 0) notes.push('没有匹配的图片：换个词，或先确认已建文本向量 / 图文向量。');
+        const total = Number(library?.total ?? 0);
+        const candidates = Number(library?.candidates ?? 0);
+        if (total === 0) {
+            return ['图库是空的（0 张）：先用 add 从工作目录导入图片，再搜。'];
+        }
+        if (!queryActive) {
+            // 没有查询词但硬过滤把候选排空时，仍要说清是「筛选没图」而不是「图库没图」。
+            if (matched === 0 && candidates === 0) {
+                return ['当前筛选下没有候选图片：图库共 ' + total + ' 张，全被标签 / 分类 / 收藏 / 文件夹条件排除了。清掉筛选再搜。'];
+            }
+            return ['没有查询词也没有查询图：按入库时间列最近图片。'];
+        }
+        if (matched === 0) {
+            if (candidates === 0) {
+                notes.push('当前筛选下没有候选图片：图库共 ' + total + ' 张，全被标签 / 分类 / 收藏 / 文件夹条件排除了。清掉筛选再搜。');
+            } else {
+                notes.push('扫了 ' + candidates + ' 张候选，没有一张命中：换个词，或先确认已建文本向量 / 图文向量。');
+            }
+        }
         if (signals.length === 0) notes.push('没有可用的检索信号。');
         if (reports.textVector?.used === false && reports.textVector?.reason !== undefined) notes.push('文本向量：' + reports.textVector.reason);
         if (reports.textVector?.remoteBlocked === true && reports.textVector?.note) notes.push('文本向量：' + reports.textVector.note);
@@ -1973,6 +2381,111 @@ export function createGallery(options = {}) {
         if (reports.imageImage?.used === false && reports.imageImage?.reason !== undefined) notes.push('以图搜图：' + reports.imageImage.reason);
         notes.push('分数是各信号加权后的可解释融合；不是概率，也不代表语义能力已经可用。');
         return notes;
+    }
+
+    /**
+     * 把库里已有的 AVIF 批量转成 JPEG（第一百二十五轮）。
+     *
+     * 新入库的 AVIF 已经在 addBytes 里转过了；这个入口是给升级前入库的老图用的。
+     * 转换在 manifest 锁外做（ffmpeg 每张几十到几百毫秒，58 张不能占着跨进程锁），
+     * 全部成功或部分成功后再拿锁一次性改 manifest，失败的单张保留 AVIF 并回原因。
+     */
+    async function convertAvifItems(options = {}) {
+        if (typeof jpegConverter !== 'function') {
+            return { ok: false, code: 'no-converter', error: '没有可用的 JPEG 转换器（需要 ffmpeg）。AVIF 原样保留。', converted: 0, failed: [] };
+        }
+        const wanted = Array.isArray(options.ids) && options.ids.length > 0
+            ? new Set(options.ids.map((id) => asText(id).trim().toLowerCase()))
+            : null;
+        await loadState();
+        const candidates = Object.values(state.items).filter((item) => {
+            const isAvif = item.facts?.ext === 'avif' || item.facts?.mediaType === 'image/avif';
+            return isAvif && (wanted === null || wanted.has(item.id));
+        });
+        if (candidates.length === 0) return { ok: true, converted: 0, scanned: 0, failed: [] };
+        const converted = [];
+        const failed = [];
+        for (const item of candidates) {
+            const suffix = process.pid + '-' + randomUUID();
+            const sourcePath = join(root, '.convert-source-' + item.id + '-' + suffix + '.avif');
+            const targetPath = join(root, '.convert-target-' + item.id + '-' + suffix + '.jpg');
+            try {
+                const bytes = await readFile(join(root, item.original));
+                await writeFile(sourcePath, bytes);
+                const out = await jpegConverter({ sourcePath, targetPath });
+                if (out?.ok !== true) {
+                    failed.push({ id: item.id, error: out?.reason ?? '转换器没有返回成功。' });
+                    continue;
+                }
+                const data = await readFile(targetPath);
+                const sniff = sniffImageBytes(data);
+                if (sniff === undefined || sniff.mime !== 'image/jpeg') {
+                    failed.push({ id: item.id, error: '转换产物不是 JPEG，已保留原图。' });
+                    continue;
+                }
+                let thumbReady = false;
+                if (typeof thumbnailer === 'function') {
+                    const thumbTmp = join(paths.thumbs, item.id + '.jpg.tmp-' + suffix);
+                    try {
+                        const made = await makeThumb(targetPath, thumbTmp);
+                        if (made.ok === true) {
+                            await renameWithRetry(thumbTmp, join(paths.thumbs, item.id + '.jpg'));
+                            thumbReady = true;
+                        }
+                    } catch {
+                        // 缩略图失败不影响原图转换；下次生成时还能补。
+                    } finally {
+                        try { await unlink(thumbTmp); } catch { /* 已改名或没写出 */ }
+                    }
+                }
+                converted.push({ id: item.id, data, sniff, thumbReady });
+            } catch (error) {
+                failed.push({ id: item.id, error: error?.message ?? String(error) });
+            } finally {
+                try { await unlink(sourcePath); } catch { /* 已清理 */ }
+                try { await unlink(targetPath); } catch { /* 已清理 */ }
+            }
+        }
+        if (converted.length === 0) {
+            return { ok: false, code: 'convert-failed', error: failed[0]?.error ?? '没有一张转换成功。', converted: 0, scanned: candidates.length, failed };
+        }
+        return await withWriteLock(async () => {
+            await loadState(true);
+            let done = 0;
+            for (const entry of converted) {
+                const current = state.items[entry.id];
+                if (current === undefined) continue;
+                const oldOriginal = current.original;
+                const nextOriginal = 'originals/' + entry.id + '.jpeg';
+                await writeAtomic(join(root, nextOriginal), entry.data);
+                current.original = nextOriginal;
+                current.facts = {
+                    ...current.facts,
+                    bytes: entry.data.length,
+                    mediaType: 'image/jpeg',
+                    ext: 'jpeg',
+                    width: Number.isFinite(entry.sniff.width) ? entry.sniff.width : current.facts?.width ?? null,
+                    height: Number.isFinite(entry.sniff.height) ? entry.sniff.height : current.facts?.height ?? null,
+                    convertedFrom: current.facts?.convertedFrom ?? 'image/avif',
+                };
+                if (entry.thumbReady) current.thumb = 'thumbs/' + entry.id + '.jpg';
+                current.updatedAt = now();
+                if (typeof oldOriginal === 'string' && oldOriginal !== '' && oldOriginal !== nextOriginal) {
+                    try { await unlink(join(root, oldOriginal)); } catch { /* 原文件可能已经不在 */ }
+                }
+                done += 1;
+            }
+            if (done > 0) await saveState();
+            return {
+                ok: true,
+                converted: done,
+                scanned: candidates.length,
+                failed,
+                note: failed.length === 0
+                    ? '已把 ' + done + ' 张 AVIF 转成 JPEG（原图替换，条目 id 不变）。'
+                    : '转换 ' + done + ' 张；' + failed.length + ' 张失败并保留 AVIF：' + failed[0].error,
+            };
+        });
     }
 
     return {
@@ -1994,6 +2507,7 @@ export function createGallery(options = {}) {
         updateManual,
         setAesthetic,
         remove,
+        convertAvifItems,
         describeImage: describeItem,
         ensureVectors,
         probeImage,

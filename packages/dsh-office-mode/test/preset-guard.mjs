@@ -39,8 +39,7 @@ async function check(name, fn) {
 }
 
 const OFFICE_TOOLS = [
-    'office_help', 'office_run', 'office_memory', 'office_web_search', 'office_web_fetch',
-    'office_search_run', 'office_search_dispatch', 'office_parse_findings',
+    'office_help', 'office_run', 'office_memory', 'office_search_dispatch',
 ];
 
 /**
@@ -149,8 +148,8 @@ await check('隐藏清单只含内置的极简模式（minimal），办公与其
 });
 
 await check('掩码里的名字按当前工具面现算（关掉的工具不进去，避免 restrict 抛未知工具）', () => {
-    assert.deepEqual(GUARDED_TOOL_NAMES, OFFICE_TOOLS, '键集就是八个工具名，顺序与工具面一致');
-    assert.deepEqual(enabledOfficeToolNames(resolveConfig({})), OFFICE_TOOLS, '空配置 = 八个全开');
+    assert.deepEqual(GUARDED_TOOL_NAMES, OFFICE_TOOLS, '键集就是四个工具名，顺序与工具面一致');
+    assert.deepEqual(enabledOfficeToolNames(resolveConfig({})), OFFICE_TOOLS, '空配置 = 四个全开');
     const off = enabledOfficeToolNames(resolveConfig({ tools: { office_run: false, office_memory: false } }));
     assert.equal(off.includes('office_run'), false);
     assert.equal(off.includes('office_memory'), false);
@@ -161,7 +160,7 @@ await check('掩码里的名字按当前工具面现算（关掉的工具不进�
 
 // ── 2. 守卫的接线 ─────────────────────────────────────────────────────────
 
-await check('极简模式的 agent 建起来时被装上拒绝掩码，名字就是八个工具', () => {
+await check('极简模式的 agent 建起来时被装上拒绝掩码，名字就是四个工具', () => {
     const { ctx, emit } = fakeCtx({ presetOf: () => 'minimal' });
     const guard = installPresetGuard(ctx, { toolNames: () => OFFICE_TOOLS });
     const { agent, calls } = fakeAgent('a1');
@@ -402,7 +401,7 @@ await check('apply() 之后 agent/created 就能触发掩码（防「模块写�
     const { apply } = await import('../src/index.js');
     const { ctx, emit, tools } = fakeCtx({ presetOf: () => 'minimal' });
     apply(ctx, {});
-    assert.ok(tools.length >= 8, `工具面至少要注册八个工具，实际 ${tools.length}`);
+    assert.ok(tools.length >= 4, `工具面至少要注册四个工具，实际 ${tools.length}`);
     const { agent, calls } = fakeAgent('a10');
     emit('agent/created', { agent });
     assert.equal(calls.length, 1, 'apply() 必须装上 agent/created 守卫');

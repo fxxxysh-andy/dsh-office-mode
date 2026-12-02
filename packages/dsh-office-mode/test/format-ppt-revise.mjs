@@ -24,7 +24,7 @@ const { createEnv } = await import('../src/engine/kit.js');
 const { resolveTheme } = await import('../src/engine/theme.js');
 const { parseXml, descendants, children } = await import('../src/engine/xml.js');
 const ppt = await import('../src/formats/ppt.js');
-const { readSlides, revise, insertImages } = await import('../src/formats/ppt-revise.js');
+const { readSlides, revise, insertImages, review } = await import('../src/formats/ppt-revise.js');
 const zipModule = await import('../src/engine/zip.js');
 
 const env = createEnv({
@@ -880,8 +880,9 @@ function integrityReport(label, parts) {
     const sdk = await buildSdk({ env, cache, config: { defaultTheme: 'plain' } });
     ok('(i3) SDK 挂上了 office.ppt.images', typeof sdk.office.ppt.images === 'function');
     ok('(i4) SDK 挂上了 office.ppt.insertImages', typeof sdk.office.ppt.insertImages === 'function');
-    ok('(i5) 既有的 readSlides / revise 还在',
-        typeof sdk.office.ppt.readSlides === 'function' && typeof sdk.office.ppt.revise === 'function');
+    ok('(i5) 既有的 readSlides / revise / review 都在',
+        typeof sdk.office.ppt.readSlides === 'function' && typeof sdk.office.ppt.revise === 'function'
+        && typeof sdk.office.ppt.review === 'function');
     // 不传 out：必须落到注入的 cache 目录里，而不是工作目录 —— 这条同时验证 sdk.js 把 {cache} 传下去了
     const sdkEx = sdk.office.ppt.images(syntheticPath);
     eq('(i6) 不传 out 时落注入的缓存目录', sdkEx.dir.startsWith('cache/'), true);
@@ -895,6 +896,166 @@ function integrityReport(label, parts) {
     ]);
     eq('(i9) 通过 SDK 插图', [sdkIns.ok, sdkIns.saved, sdkIns.applied.length], [true, true, 1]);
     eq('(i10) SDK 插完的包结构依然完整', integrityReport(sdkDeck, packageOf(sdkDeck)), []);
+}
+
+// ── (j) 只读审阅：语言问题落到页与形状，版式问题给出可执行的 fix ──────────
+{
+    const langDeck = 'review-lang.pptx';
+    const made = ppt.create({ title: '语言体检样例', theme: 'plain', path: langDeck }, env);
+    made.cover({ title: '封面' })
+        .bullets({
+            title: '一句话记住这条链',
+            items: [
+                '底层逻辑：不是把功能堆上去，而是先让人少记一件事',
+                '闭环、抓手、颗粒度要一起看',
+            ],
+        })
+        .closing({ title: '谢谢' });
+    made.save();
+
+    const rv = review(langDeck, {}, env);
+    ok('(j1) review 只读返回 ok', rv.ok === true && rv.path === langDeck);
+    ok('(j2) 命中「一句话记住这条链」为 L1/high',
+        rv.issues.some((item) => item.code === 'L1' && item.severity === 'high'
+            && item.text.includes('一句话记住') && item.name === 'Title' && item.page === 2),
+        JSON.stringify(rv.issues.filter((item) => item.kind === 'language').slice(0, 3)));
+    ok('(j3) 黑话/对举/提示语冒号也逐条报出',
+        ['L2', 'L3', 'L4'].every((code) => rv.issues.some((item) => item.code === code)),
+        JSON.stringify(rv.issues.map((item) => item.code)));
+    ok('(j4) 每条都有可执行的 suggestion', rv.issues.every((item) => item.suggestion.length > 8));
+    ok('(j5) 只回问题，不回全量形状', rv.issues.length < rv.counts.shapes);
+    ok('(j6) counts 按 code 计数', rv.counts.byCode.L1 >= 1, JSON.stringify(rv.counts));
+
+    const report = ppt.read(langDeck, env);
+    ok('(j7) read() 的 warnings 里带上语言体检，生成后就能看到',
+        report.warnings.some((line) => /语言体检/.test(line) && /一句话记住/.test(line)),
+        JSON.stringify(report.warnings.filter((line) => /语言体检/.test(line))));
+
+    const before = readFileSync(join(outDir, langDeck));
+    review(langDeck, {}, env);
+    eq('(j8) review 不改文件', Buffer.compare(before, readFileSync(join(outDir, langDeck))), 0);
+}
+
+// ── (k) 内容体量：文字页太稀、助手页只有标题；cards fill 铺满版心 ─────────────
+{
+    const thinDeck = 'review-fullness.pptx';
+    const made = ppt.create({ title: '体量体检样例', theme: 'plain', path: thinDeck }, env);
+    made.cover({ title: '封面' })
+        .bullets({ title: '要点', items: ['一', '二'] })
+        .cards({ title: '卡片', items: [{ title: '甲' }, { title: '乙' }], columns: 2 })
+        .closing({ title: '谢谢' });
+    made.save();
+
+    const rv = review(thinDeck, { language: false }, env);
+    const sparse = rv.issues.find((item) => item.code === 'SPARSE_PAGE');
+    const thin = rv.issues.find((item) => item.code === 'THIN_HELPER');
+    ok('(k1) 两三条短要点报 SPARSE_PAGE/high', sparse?.page === 2 && sparse?.severity === 'high'
+        && sparse?.kind === 'fullness' && sparse?.shape === null, JSON.stringify(sparse));
+    ok('(k2) 只有标题的卡片页报 THIN_HELPER/high', thin?.page === 3 && thin?.severity === 'high'
+        && thin?.kind === 'fullness', JSON.stringify(thin));
+    ok('(k3) 体量问题也带可执行建议', /deck\.cards|iconGrid/.test(sparse?.suggestion ?? '')
+        && /15–40 字|fill:true/.test(thin?.suggestion ?? ''), JSON.stringify([sparse?.suggestion, thin?.suggestion]));
+    const off = review(thinDeck, { language: false, fullness: false }, env);
+    ok('(k4) fullness:false 可以只看语言与版式',
+        off.issues.every((item) => item.kind !== 'fullness'), JSON.stringify(off.issues));
+    ok('(k4b) 版式自带的出血装饰（Cover Glow/Title Band）不报越页',
+        off.issues.every((item) => item.code !== 'OFF_PAGE'), JSON.stringify(off.issues.filter((item) => item.code === 'OFF_PAGE')));
+    ok('(k4c) 正常一行卡片正文不误报 TEXT_OVERFLOW',
+        rv.issues.every((item) => item.code !== 'TEXT_OVERFLOW'), JSON.stringify(rv.issues.filter((item) => item.code === 'TEXT_OVERFLOW')));
+
+    const tableDeck = 'review-table.pptx';
+    const table = ppt.create({ title: '表格体量', theme: 'plain', path: tableDeck }, env);
+    table.cover({ title: '封面' })
+        .table({ title: '两行数据', columns: ['项目', '值'], rows: [['甲', '1'], ['乙', '2']] })
+        .save();
+    const tableRv = review(tableDeck, { language: false }, env);
+    ok('(k7) 表格/图表页不套用卡片的「内容偏薄」补法',
+        tableRv.issues.every((item) => item.kind !== 'fullness'), JSON.stringify(tableRv.issues));
+
+    const flat = 'cards-flat.pptx';
+    const flatDeck = ppt.create({ title: '不铺满', theme: 'plain', path: flat }, env);
+    flatDeck.cover({ title: '封面' })
+        .cards({ title: '卡片', items: [{ title: '甲', body: '一句' }, { title: '乙', body: '一句' }], columns: 2 })
+        .save();
+    const fill = 'cards-fill.pptx';
+    const fillDeck = ppt.create({ title: '铺满', theme: 'plain', path: fill }, env);
+    fillDeck.cover({ title: '封面' })
+        .cards({ title: '卡片', items: [{ title: '甲', body: '一句' }, { title: '乙', body: '一句' }], columns: 2, fill: true })
+        .save();
+    const cardOf = (file) => {
+        const page = readSlides(file, env).pages.find((item) => item.shapes.some((shape) => shape.name === 'Card 1'));
+        return page.shapes.find((shape) => shape.name === 'Card 1');
+    };
+    const flatCard = cardOf(flat);
+    const fillCard = cardOf(fill);
+    ok('(k5) cards fill:true 把卡片拉到整块版心', fillCard.h > flatCard.h + 2,
+        JSON.stringify([flatCard.h, fillCard.h]));
+    eq('(k6) fill 不改变卡片宽度', Math.abs(fillCard.w - flatCard.w) < 0.02, true);
+}
+
+{
+    const layoutDeck = 'review-layout.pptx';
+    const made = ppt.create({ title: '版式体检样例', theme: 'plain', path: layoutDeck }, env);
+    made.cover({ title: '封面' }).bullets({ title: '要点', items: ['一', '二'] });
+    made.page().shape({ preset: 'rect', x: 31, y: 2, w: 6, h: 3, fill: 'DDEAF6', text: '越界块' });
+    made.save();
+
+    const listed = readSlides(layoutDeck, env);
+    const page = listed.pages.find((item) => item.shapes.some((shape) => shape.text === '越界块'));
+    const block = page.shapes.find((shape) => shape.text === '越界块');
+    const rv = review(layoutDeck, { slides: page.index, language: false }, env);
+    const off = rv.issues.find((item) => item.code === 'OFF_PAGE');
+    ok('(j9) 越页被报为 OFF_PAGE/high 并带 fix', off?.severity === 'high'
+        && off?.shape === block.id && off?.fix?.move !== undefined, JSON.stringify(rv.issues));
+    const fixed = revise(layoutDeck, [{ slide: page.index, shape: block.id, move: off.fix.move }], env);
+    ok('(j10) fix 里的 move 可以直接抄进 revise', fixed.ok === true);
+    const again = review(layoutDeck, { slides: page.index, language: false }, env);
+    ok('(j11) 改完再 review 不再报越页',
+        again.issues.every((item) => item.code !== 'OFF_PAGE'), JSON.stringify(again.issues));
+}
+
+{
+    const rvDeck = 'review-align.pptx';
+    const made = ppt.create({ title: '对齐样例', theme: 'plain', path: rvDeck }, env);
+    made.cover({ title: '封面' }).cards({
+        title: '卡片页',
+        items: [{ title: '甲', body: '甲的内容' }, { title: '乙', body: '乙的内容' }, { title: '丙', body: '丙的内容' }],
+        columns: 3,
+    });
+    made.save();
+
+    let listed = readSlides(rvDeck, env);
+    let page = listed.pages.find((item) => item.shapes.some((shape) => shape.name === 'Card 1'));
+    const cardOf = (number) => page.shapes.find((shape) => shape.name === 'Card ' + number);
+    const bodyOf = (number) => page.shapes.find((shape) => shape.name === 'Card ' + number + ' Body');
+    const relative = bodyOf(1).y - cardOf(1).y;
+
+    const moved = revise(rvDeck, [{ slide: page.index, shape: 'Card 2', move: { dx: 1.5, dy: 1 } }], env);
+    eq('(j12) 先挪一张卡', [moved.ok, moved.applied[0]?.op], [true, 'move']);
+
+    const aligned = revise(rvDeck, [{ slide: page.index, shape: 'Card 1', align: 'top', to: 'Card 2' }], env);
+    eq('(j13) align 整组移动并记录', [aligned.ok, aligned.applied[0]?.op, aligned.applied[0]?.align], [true, 'align', 'top']);
+    listed = readSlides(rvDeck, env);
+    page = listed.pages.find((item) => item.shapes.some((shape) => shape.name === 'Card 1'));
+    ok('(j14) 对齐全组顶边', Math.abs(cardOf(1).y - cardOf(2).y) < 0.02,
+        JSON.stringify([cardOf(1).y, cardOf(2).y]));
+    eq('(j15) 子形状相对位置不变', Math.abs((bodyOf(1).y - cardOf(1).y) - relative) < 0.02, true);
+
+    const spread = revise(rvDeck, [{ slide: page.index, shape: ['Card 1', 'Card 2', 'Card 3'], distribute: 'horizontal' }], env);
+    eq('(j16) 数组选择器 + distribute 生效',
+        [spread.ok, spread.applied[0]?.op, spread.applied[0]?.axis], [true, 'distribute', 'horizontal']);
+    listed = readSlides(rvDeck, env);
+    page = listed.pages.find((item) => item.shapes.some((shape) => shape.name === 'Card 1'));
+    const xs = [1, 2, 3].map((n) => cardOf(n).x).sort((a, b) => a - b);
+    const gaps = [xs[1] - xs[0], xs[2] - xs[1]];
+    ok('(j17) 三张卡等间距', Math.abs(gaps[0] - gaps[1]) < 0.03, JSON.stringify(gaps));
+
+    const same = revise(rvDeck, [{ slide: page.index, shape: ['Card 1', 'Card 2', 'Card 3'], distribute: 'horizontal' }], env);
+    eq('(j18) 已经等间距时不落盘', [same.ok, same.saved], [false, false]);
+    ok('(j19) skipped 说清「间距已经一致」', same.skipped.some((item) => /间距已经一致/.test(item.reason)), JSON.stringify(same.skipped));
+
+    const texts = revise(rvDeck, [{ slide: page.index, shape: ['Card 1 Body', 'Card 3 Body'], replace: [['的内容', '']] }], env);
+    eq('(j20) 数组选择器对文字动作同样有效', [texts.ok, texts.applied.length], [true, 2]);
 }
 
 // ── 结果 ───────────────────────────────────────────────────────────────────

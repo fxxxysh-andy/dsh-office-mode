@@ -1382,3 +1382,255 @@ function normalizeDeaiRegister(value) {
     const id = DEAI_REGISTER_ALIASES[key] ?? (DEAI_REGISTERS[key] !== undefined ? key : 'general');
     return { id, ...DEAI_REGISTERS[id] };
 }
+
+// ── 自动语言体检（第一百三十三轮）──────────────────────────────────────────
+// 与 writingDeai 的分工：deai 只报 A1/A2/M1 三类句式；lint 把它们与
+// writingAudit 里已经标定过的节奏/结构信号、以及几条高精度结构规则合并成
+// 一份可定位的问题清单。只报不改，不引入模型，也不声称能判断「像不像人」。
+const LINT_AUDIT_RULES = {
+    'uniform-sentences': { code: 'S5', label: '句长过匀', severity: 'high', suggestion: '把连续同长的句子拆成「长—短—中」，至少让一句落到 12 字以内。' },
+    'flat-rhythm': { code: 'S5', label: '句长偏匀', severity: 'medium', suggestion: '在关键判断前后各放一句短句，让节奏有落点。' },
+    'long-sentences': { code: 'S5', label: '长句过多', severity: 'medium', suggestion: '把 45 字以上的句子拆开；一句话只推进一个判断。' },
+    'no-short-sentences': { code: 'S5', label: '缺短句', severity: 'medium', suggestion: '关键判断单独成短句；不要让所有信息都挤在长句里。' },
+    'uniform-paragraphs': { code: 'S5', label: '段长过匀', severity: 'medium', suggestion: '该短的地方短，该展开的地方展开；不要每段都写成同一个长度。' },
+    'summary-repeat': { code: 'S2', label: '总结反复', severity: 'medium', suggestion: '全文只在收束处总结一次；每节结尾换成判断、条件或下一步。' },
+    'section-summary': { code: 'S2', label: '每节都收尾', severity: 'medium', suggestion: '删掉复述式收尾，只留带条件 / 代价 / 下一步的那一句。' },
+    'no-turn': { code: 'S8', label: '通篇顺推', severity: 'high', suggestion: '在论证最顺的地方加一句让步、反例或竞争解释，并把它接住。' },
+    'anchor-sparse': { code: 'S9', label: '锚点不足', severity: 'medium', suggestion: '每 150 字补一个可核对锚点：数字带口径、日期、专名、原话或具体场景；补不出就写「这是推测」。' },
+    'abstract-heavy': { code: 'S10', label: '抽象词过密', severity: 'medium', suggestion: '每个抽象判断后补一个数字、场景或反例；补不出就说明它只是推测。' },
+    'repeated-openings': { code: 'S4', label: '句首重复', severity: 'medium', suggestion: '换主语、从句中段起句，或把重复的开头并进上一句。' },
+    'metaphor-overuse': { code: 'S11', label: '比喻过密', severity: 'low', suggestion: '比喻最多一个，并说明它在哪里不成立；不要连续换喻体。' },
+    'over-hedging': { code: 'S11', label: '模糊限定过多', severity: 'low', suggestion: '该下判断的地方下判断，把依据和适用范围放在旁边。' },
+};
+
+const LINT_DEAI_SUGGESTIONS = {
+    A1: '把「不是 A 而是 B」改成直接说 B，或补上 A 成立的条件；连续出现时至少删掉一半。',
+    A2: '删掉「结论 / 原因……：」的提示语，直接把内容写成一句话。',
+    M1: '删掉「先说 / 说白了」这类起手式，直接从内容开始。',
+};
+
+const LINT_EMPTY_CLOSING_RE = /(?:让我们|希望大家|携手|共同|贡献力量|开启.{0,8}新篇章|谱写.{0,8}篇章|注入.{0,8}动力|未来可期|拭目以待|必将|一定会|定能|大有可为|前景广阔|值得期待)/u;
+const LINT_EMPTY_CLOSING_START_RE = /^(?:总而言之|总的来说|总之|综上所述|由此可见|未来|随着[^。！？\n]{0,20}(?:发展|进步|到来)|让我们|希望|相信)/u;
+const LINT_CONNECTOR_RE = /^(?:[-*+]\s*|\d+[.)、]\s*)?(?:首先|其次|再次|接下来|最后|第一|第二|第三|其一|其二|另一方面|此外)/u;
+const LINT_SECTION_PREFIX_RE = /^(?:[-*+]\s*|\d+[.)、]\s*|[「『“"'])/u;
+
+function shortExcerpt(value, limit = 56) {
+    const clean = String(value ?? '').replace(/\s+/gu, ' ').trim();
+    return Array.from(clean).slice(0, limit).join('');
+}
+
+function medianOf(values) {
+    if (values.length === 0) return 0;
+    const sorted = [...values].sort((left, right) => left - right);
+    const middle = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle];
+}
+
+function lintIssue(code, label, kind, severity, text, message, suggestion, section = null, span = undefined) {
+    return {
+        code,
+        label,
+        kind,
+        severity,
+        text: shortExcerpt(text),
+        ...(span === undefined ? {} : { span }),
+        section,
+        message,
+        suggestion,
+    };
+}
+
+/**
+ * 自动语言体检：把句式、节奏与结构信号合成一份可定位的问题清单。
+ *
+ * 只读：不改文件、不调模型、不返回分数。结构信号优先高精度；规则命中时
+ * 给的是可执行改法，而不是「AI 含量」。options.max 控制返回条数（默认 6）。
+ */
+export function writingLint(text, options = {}) {
+    if (typeof text !== 'string' || text.trim() === '') {
+        throw new Error('office.writing.lint：没有正文可查；传完整的 Markdown 或纯文本。');
+    }
+    const opts = options ?? {};
+    const register = normalizeDeaiRegister(opts.register);
+    const max = clamp(opts.max ?? 6, 1, 20);
+    const signals = writingSignals(text);
+    const sections = splitSections(text);
+    const namedSections = sections.filter((section) => section.heading !== '(全文)');
+    const paragraphs = splitParagraphs(text);
+    const issues = [];
+
+    const deai = writingDeai(text, { register: register.id });
+    for (const flag of deai.flags) {
+        const first = flag.spans[0];
+        if (first === undefined) continue;
+        issues.push(lintIssue(
+            flag.code,
+            flag.label,
+            'language',
+            flag.confidence === 'high' ? 'high' : 'medium',
+            first.text,
+            flag.reason,
+            LINT_DEAI_SUGGESTIONS[flag.code] ?? '删掉这个句式，直接写内容。',
+            null,
+            { start: first.start, end: first.end },
+        ));
+    }
+
+    const audit = writingAudit(text);
+    const auditCodes = new Set();
+    for (const warning of audit.warnings) {
+        const rule = LINT_AUDIT_RULES[warning.code];
+        if (rule === undefined || auditCodes.has(rule.code)) continue;
+        auditCodes.add(rule.code);
+        issues.push(lintIssue(
+            rule.code,
+            rule.label,
+            rule.code === 'S10' || rule.code === 'S11' ? 'language' : 'structure',
+            rule.severity,
+            warning.message,
+            warning.message,
+            rule.suggestion,
+            warning.section ?? null,
+        ));
+    }
+
+    if (namedSections.length >= 5) {
+        const lengths = namedSections.map((section) => countChars(section.text));
+        const median = Math.round(medianOf(lengths));
+        if (median < 120) {
+            const many = namedSections.length >= 7 && median < 90;
+            issues.push(lintIssue(
+                'S1',
+                '小节碎片化',
+                'structure',
+                many ? 'high' : 'medium',
+                namedSections.length + ' 节 / 中位 ' + median + ' 字',
+                namedSections.length + ' 个小节，中位只有 ' + median + ' 字：每节刚开头就换标题，读起来像提纲而不是文章。',
+                '合并相邻小节，或把每节写到至少一个完整论证（约 120 字以上）再换标题。',
+            ));
+        }
+    }
+
+    if (paragraphs.length >= 4) {
+        const openers = paragraphs.filter((paragraph) => LINT_CONNECTOR_RE.test(paragraph));
+        const ratio = openers.length / paragraphs.length;
+        if (openers.length >= 3 && ratio >= 0.35) {
+            const heavy = openers.length >= 5 && ratio >= 0.5;
+            const terms = [...new Set(openers.map((paragraph) => LINT_CONNECTOR_RE.exec(paragraph)?.[0]?.replace(LINT_SECTION_PREFIX_RE, '').trim()).filter(Boolean))];
+            issues.push(lintIssue(
+                'S3',
+                '连接词骨架',
+                'structure',
+                heavy ? 'high' : 'medium',
+                (terms.slice(0, 4).join('、') || '首先/其次/最后') + ' ×' + openers.length,
+                openers.length + ' 段用序号或连接词开头（占 ' + Math.round(ratio * 100) + '%）：段落靠骨架衔接，不靠内容推进。',
+                '删掉能靠语序接上的连接词；每段首句直接给这一段的判断，只保留真正表示顺序的一处。',
+            ));
+        }
+    }
+
+    if (paragraphs.length >= 5 && !auditCodes.has('S4')) {
+        const openingMap = new Map();
+        for (const paragraph of paragraphs) {
+            const sentence = splitSentences(paragraph)[0] ?? paragraph;
+            const cleaned = sentence.replace(LINT_SECTION_PREFIX_RE, '').replace(/^[\s，,。！？!?、；;：:]+/u, '');
+            const opening = Array.from(cleaned).slice(0, 4).join('');
+            if (opening.length < 2) continue;
+            const entry = openingMap.get(opening) ?? { count: 0, section: null };
+            entry.count += 1;
+            openingMap.set(opening, entry);
+        }
+        const repeated = [...openingMap.entries()]
+            .filter(([, entry]) => entry.count >= 3)
+            .sort((left, right) => right[1].count - left[1].count)[0];
+        if (repeated !== undefined && repeated[1].count / paragraphs.length >= 0.4) {
+            issues.push(lintIssue(
+                'S4',
+                '段首同构',
+                'structure',
+                'medium',
+                repeated[0] + ' ×' + repeated[1].count,
+                repeated[1].count + ' 个段落用同样的开头「' + repeated[0] + '」：读者会预判下一句，注意力从内容滑走。',
+                '换主语、从句中段起句，或把重复的开头并进上一句。',
+            ));
+        }
+    }
+
+    if (!auditCodes.has('S2') && signals.clicheTotal >= 3) {
+        const terms = signals.cliches.filter((item) => item.term !== '首先/其次/最后');
+        const total = terms.reduce((sum, item) => sum + item.count, 0);
+        if (total >= 2 || (terms.length > 0 && auditCodes.has('S3'))) {
+            issues.push(lintIssue(
+                'S7',
+                '套话/模板词',
+                'language',
+                signals.clicheDensity >= 8 ? 'high' : 'medium',
+                terms.slice(0, 3).map((item) => item.term).join('、') + ' ×' + total,
+                '套话/模板词 ' + total + ' 处（' + terms.slice(0, 3).map((item) => item.term).join('、') + '）：换成一个具体对象、时间或动作。',
+                '先删连接词骨架，再看段落还能不能靠内容接上；不能就补事实或例子。',
+            ));
+        }
+    }
+
+    if (sections.length > 0) {
+        const lastSection = sections[sections.length - 1];
+        const lastParagraphs = splitParagraphs(lastSection.text);
+        const closing = lastParagraphs[lastParagraphs.length - 1] ?? '';
+        const closingChars = countChars(closing);
+        const hasConcrete = /\d|[A-Za-z]{2,}|例如|比如|具体|第[一二三四五六七八九十]|下一步|截止|\d+年|\d+月|\d+日/u.test(closing);
+        const genericResearch = /未来(?:的)?研究|后续研究|进一步研究/u.test(closing);
+        const emptyStart = LINT_EMPTY_CLOSING_START_RE.test(closing);
+        const call = LINT_EMPTY_CLOSING_RE.test(closing);
+        if (closingChars >= 12 && closingChars <= 180 && !hasConcrete && !genericResearch && (emptyStart || call)) {
+            issues.push(lintIssue(
+                'S6',
+                '空泛收尾',
+                'structure',
+                call ? 'high' : 'medium',
+                closing,
+                '结尾落在「未来 / 希望 / 号召」上，没有可执行动作、成立条件或可检验判断。',
+                '换成下一步具体动作、成立条件或一个可验证的判断；不要用「未来可期 / 共同努力」收尾。',
+                lastSection.heading === '(全文)' ? null : lastSection.heading,
+            ));
+        }
+    }
+
+    const severityRank = { high: 0, medium: 1, low: 2 };
+    issues.sort((left, right) => (
+        severityRank[left.severity] - severityRank[right.severity]
+        || (left.kind === right.kind ? 0 : left.kind === 'language' ? -1 : 1)
+    ));
+    const byCode = {};
+    for (const issue of issues) byCode[issue.code] = (byCode[issue.code] ?? 0) + 1;
+    const counts = {
+        issues: issues.length,
+        high: issues.filter((issue) => issue.severity === 'high').length,
+        medium: issues.filter((issue) => issue.severity === 'medium').length,
+        low: issues.filter((issue) => issue.severity === 'low').length,
+        byCode,
+    };
+    const kept = issues.slice(0, max);
+    return {
+        ok: true,
+        format: 'lint',
+        register: { id: register.id, label: register.label },
+        chars: signals.chars,
+        stats: {
+            chars: signals.chars,
+            paragraphs: paragraphs.length,
+            sentences: signals.sentences,
+            sections: namedSections.length,
+            sectionMedian: namedSections.length === 0 ? 0 : Math.round(medianOf(namedSections.map((section) => countChars(section.text)))),
+            connectorParagraphs: paragraphs.filter((paragraph) => LINT_CONNECTOR_RE.test(paragraph)).length,
+            clicheTotal: signals.clicheTotal,
+        },
+        issues: kept,
+        returned: kept.length,
+        truncated: issues.length > kept.length,
+        counts,
+        note: '只报可解释的文本信号，不是 AI 检测器，也没有分数；只读，不改文件。',
+        hint: counts.high > 0
+            ? '先改 high；同一处只改一次，改完再 lint 复检。'
+            : '没有 high；按 medium 逐条改，不要为了清零而加无关内容。',
+    };
+}

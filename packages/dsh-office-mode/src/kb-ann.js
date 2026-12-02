@@ -33,6 +33,8 @@ export const ANN_DEFAULTS = { m: 16, efConstruction: 200, efSearch: 64, seed: 0x
 export const ANN_MAX_EF = 512;
 /** 头长度（字节）：魔数 4 + 版本 4 + 维度 4 + 槽位 4 + 存活 4 + 墓碑 4 + M 4 + efC 4 + 入口 4 + 最大层 4 + 种子 4 = 44。 */
 const HEADER_BYTES = 44;
+/** 序列化时按整段字节拷贝向量；大端机器（极少见）退回逐元素写，保证跨平台可读。 */
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 function asText(value) {
     if (typeof value === 'string') return value;
@@ -280,7 +282,12 @@ export function createAnnIndex(options = {}) {
         }
     }
 
-    function insertRaw(id, vector) {
+    /**
+     * 插入一个节点。`ef` 默认用建图的 efConstruction；增量补齐（补嵌入、批量导入）
+     * 时可以用更小的 beam —— 新节点的边只影响它自己的可达性，而检索命中的候选
+     * 最终都要回到库里的原始向量精确重算，召回损失远小于建图时间收益。
+     */
+    function insertRaw(id, vector, ef = efConstruction) {
         const slot = grow();
         const level = levelOf();
         ids[slot] = id;
@@ -299,7 +306,7 @@ export function createAnnIndex(options = {}) {
         for (let levelAt = maxLevel; levelAt > level; levelAt -= 1) current = greedy(vector, current.slot, levelAt);
         let entries = [current.slot];
         for (let levelAt = Math.min(level, maxLevel); levelAt >= 0; levelAt -= 1) {
-            const found = searchLayer(vector, entries, efConstruction, levelAt);
+            const found = searchLayer(vector, entries, ef, levelAt);
             const neighbors = selectNeighbors(found, m);
             connect(slot, neighbors, levelAt);
             if (found.length > 0) entries = found.map((item) => item.slot);
@@ -332,7 +339,7 @@ export function createAnnIndex(options = {}) {
         },
 
         /** 插入或更新；返回 false 表示向量不可用（维度不对 / 零向量）。 */
-        add(id, vector) {
+        add(id, vector, opts = {}) {
             const key = asText(id);
             if (key === '') return false;
             const vec = normalized(vector, dim);
@@ -343,7 +350,10 @@ export function createAnnIndex(options = {}) {
                 markDead(existing);
                 idToSlot.delete(key);
             }
-            insertRaw(key, vec);
+            const ef = opts !== null && typeof opts === 'object' && Number.isFinite(opts.ef)
+                ? clampInt(opts.ef, efConstruction, m, 1_000)
+                : efConstruction;
+            insertRaw(key, vec, ef);
             return true;
         },
 
@@ -439,10 +449,17 @@ export function createAnnIndex(options = {}) {
                 record.writeUInt8(Math.min(255, levels[slot]), at); at += 1;
                 record.writeUInt8(tombstones[slot], at); at += 1;
                 idBytes.copy(record, at); at += idBytes.length;
-                for (let i = 0; i < dim; i += 1) {
-                    record.writeFloatLE(vectors[slot][i], at);
-                    at += 4;
+                // 向量整段拷过去：逐元素 writeFloatLE 在小端机器上是同样的字节序，
+                // 但 1 万节点 × 256 维要多做 256 万次函数调用（实测解析慢 3–4 倍）。
+                if (LITTLE_ENDIAN) {
+                    Buffer.from(vectors[slot].buffer, vectors[slot].byteOffset, dim * 4).copy(record, at);
+                } else {
+                    for (let i = 0; i < dim; i += 1) {
+                        record.writeFloatLE(vectors[slot][i], at);
+                        at += 4;
+                    }
                 }
+                at += dim * 4;
                 for (let levelAt = 0; levelAt < levelCount; levelAt += 1) {
                     const neighbors = links[slot][levelAt] ?? [];
                     record.writeUInt16LE(neighbors.length, at); at += 2;
@@ -539,8 +556,17 @@ function readNodes(buffer, nodeCount, dim) {
         const tomb = buffer.readUInt8(at); at += 1;
         if (at + idLen + dim * 4 > buffer.length) throw new Error('ANN 文件在 id / 向量处截断');
         const id = buffer.toString('utf8', at, at + idLen); at += idLen;
-        const vector = new Float32Array(dim);
-        for (let i = 0; i < dim; i += 1) { vector[i] = buffer.readFloatLE(at); at += 4; }
+        let vector;
+        if (LITTLE_ENDIAN) {
+            // 整段 memcpy 再按 Float32Array 视图读：与上面的写格式互逆。
+            const bytes = new Uint8Array(dim * 4);
+            buffer.copy(Buffer.from(bytes.buffer), 0, at, at + dim * 4);
+            vector = new Float32Array(bytes.buffer);
+        } else {
+            vector = new Float32Array(dim);
+            for (let i = 0; i < dim; i += 1) vector[i] = buffer.readFloatLE(at + i * 4);
+        }
+        at += dim * 4;
         const perLevel = [];
         for (let levelAt = 0; levelAt <= level; levelAt += 1) {
             if (at + 2 > buffer.length) throw new Error('ANN 文件在邻居数处截断');

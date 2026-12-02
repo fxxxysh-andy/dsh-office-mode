@@ -110,12 +110,13 @@ function siteAwareSeam(hits = {}, plain = [{ url: 'https://other.example.com/1',
 
 /**
  * 站点优先的测试配置：把两条免 Key 抓取通道配成回环地址（在 SSRF 防线处当场失败，
- * 离线且带确定的错误码），于是 office_web_search 一定落到假接缝上。
+ * 离线且带确定的错误码），于是 web_search 一定落到假接缝上。
  */
 function siteTestConfig(sites = {}) {
     return resolveConfig({
         search: {
             sites,
+            providerOrder: ['seam'],
             providers: {
                 duckduckgo: { baseURL: 'http://127.0.0.1:1' },
                 searxng: { baseURL: 'http://127.0.0.1:1' },
@@ -197,8 +198,8 @@ await check('提纲列出全部渠道，标出必须项，并给出可照抄的�
     assert.equal(type.id, 'hotspot');
     assert.ok(text.includes('检索提纲：某地化工厂爆炸'));
     assert.ok(text.includes('★'), '必须覆盖的渠道要有 ★ 标记');
-    assert.ok(text.includes('office_web_search({'), '要给出抓取搜索的调用形状');
-    assert.ok(text.includes('office_web_search({ queries: ["<下面任一条> 最新"'), '热点类要给出带时间词的调用形状');
+    assert.ok(text.includes('web_search({'), '要给出抓取搜索的调用形状');
+    assert.ok(text.includes('web_search({ queries: ["<下面任一条> 最新"'), '热点类要给出带时间词的调用形状');
     assert.ok(text.includes('site:v2ex.com'), '社交平台渠道要写出 site: 限定');
     assert.ok(text.includes('时间窗写进查询词'), '权威媒体渠道要说明时间窗写进查询词');
     for (const channel of type.channels) {
@@ -238,7 +239,7 @@ await check('带时间窗的渠道任务书写出时间词口径', () => {
     const type = contentType('hotspot');
     const timed = type.channels.find((c) => c.engine === 'timed');
     const prompt = buildChannelPrompt(timed, '某事件', '.office/search/x/01.md', type.name);
-    assert.ok(prompt.includes('office_web_search'), '时间窗渠道也要走抓取搜索');
+    assert.ok(prompt.includes('web_search'), '时间窗渠道也要走抓取搜索');
     assert.ok(prompt.includes('时间窗写进查询词'), '任务书要说明时间窗的表达方式');
 });
 
@@ -585,7 +586,7 @@ await check('装配期探工具面：缺哪些检索工具问得出来，问不�
     const officeLike = ['ask_user_question', 'edit', 'glob', 'grep', 'office_help', 'office_memory', 'office_run', 'present', 'read', 'read_image', 'write'];
     assert.deepEqual(
         missingChannelTools(withSchemas(officeLike)),
-        ['office_web_search', 'office_web_fetch'],
+        ['web_search', 'web_fetch'],
         '办公 preset 缺的正是那两个抓取工具（read / read_image / write 是齐的）',
     );
     assert.deepEqual(missingChannelTools(withSchemas(CHANNEL_TOOLS)), [], '齐备时返回空数组，不是 undefined');
@@ -631,7 +632,7 @@ await check('组合缺检索工具：不再逐渠道去撞失败，反馈里只�
 
     assert.equal(out.ok, true, '内置通道照样该把渠道跑完');
     assert.equal(started, 0, '装配期就知道缺工具，不该再起子代理去撞一次（撞了必然被拒）');
-    assert.deepEqual(out.toolGap, ['office_web_search', 'office_web_fetch']);
+    assert.deepEqual(out.toolGap, ['web_search', 'web_fetch']);
     assert.ok(out.jobs.every((job) => job.via === 'builtin'));
 
     const text = renderDispatch(out);
@@ -676,7 +677,7 @@ await check('子代理与内置检索都没有时，仍给出可执行的替代�
     // 失败说明必须把降级路径写清楚：办公模式里 Agent Teams 是默认开的，
     // 「换个说法再试一次」不如「改用 spawn_teammate 逐渠道派工」有用。
     assert.ok(NO_SUBAGENTS_HINT.includes('spawn_teammate'), '降级提示要点名 Agent Teams 的入口');
-    assert.ok(NO_SUBAGENTS_HINT.includes('office_parse_findings'), '降级后仍要回到解析这一步');
+    assert.ok(NO_SUBAGENTS_HINT.includes('office_search_dispatch'), '降级后仍要回到解析这一步');
 });
 
 await check('engine=subagent 但组合里没有 subagents 服务时，明确报出替代方案', async () => {
@@ -778,10 +779,10 @@ await check('派工把子代理的工具裁成只留检索与写盘', async () =
         fakeCtx,
     );
     assert.ok(seenFilter !== null && Array.isArray(seenFilter.allow), '必须传 toolFilter.allow 白名单');
-    for (const wanted of ['office_web_search', 'office_web_fetch', 'read', 'read_image', 'write']) {
+    for (const wanted of ['web_search', 'web_fetch', 'read', 'read_image', 'write']) {
         assert.ok(seenFilter.allow.includes(wanted), `白名单缺 ${wanted}`);
     }
-    for (const unwanted of ['web_search', 'advanced_search', 'platform_search', 'web_fetch', 'office_run', 'office_help', 'office_memory', 'bash', 'pwsh', 'spawn_teammate', 'team_task_create', 'present', 'todo_write', 'skill']) {
+    for (const unwanted of ['advanced_search', 'platform_search', 'office_run', 'office_help', 'office_memory', 'bash', 'pwsh', 'spawn_teammate', 'team_task_create', 'present', 'todo_write', 'skill']) {
         assert.ok(!seenFilter.allow.includes(unwanted), `白名单不该放行 ${unwanted}`);
     }
     assert.ok(!('deny' in seenFilter), '用白名单而不是黑名单：新工具不会悄悄漏给子代理');
@@ -791,13 +792,13 @@ await check('子代理工具面是极简的：只留检索、取正文、读、�
     // 这是一条硬约束：子代理挂的工具一多就会跑偏。数量与内容都钉住，
     // 以后谁往里加工具都会先看到这条测试失败。
     assert.deepEqual([...CHANNEL_TOOLS], [
-        'office_web_search',
-        'office_web_fetch',
+        'web_search',
+        'web_fetch',
         'read',
         'read_image',
         'write',
     ]);
-    for (const unwanted of ['web_search', 'advanced_search', 'platform_search', 'web_fetch', 'edit', 'glob', 'grep', 'bash', 'pwsh', 'office_run', 'office_help', 'office_memory', 'spawn_teammate', 'team_task_create', 'team_task_list', 'wait_agent', 'present', 'todo_write', 'goal', 'skill', 'subagent', 'run_code']) {
+    for (const unwanted of ['advanced_search', 'platform_search', 'edit', 'glob', 'grep', 'bash', 'pwsh', 'office_run', 'office_help', 'office_memory', 'spawn_teammate', 'team_task_create', 'team_task_list', 'wait_agent', 'present', 'todo_write', 'goal', 'skill', 'subagent', 'run_code']) {
         assert.ok(!CHANNEL_TOOLS.includes(unwanted), `极简面不该有 ${unwanted}`);
     }
 });
@@ -813,7 +814,7 @@ await check('任务书告知子代理只有哪些工具，并给了图片读法'
 
 await check('派工结果反馈里明确提示下一步解析', () => {
     const text = renderDispatch({ topic: '某事件', jobs: [{ channel: '泛搜', path: 'a.md', ok: true }] });
-    assert.ok(text.includes('office_parse_findings'), '要指向下一步');
+    assert.ok(text.includes('office_search_dispatch'), '要指向下一步');
     assert.ok(text.includes('不要把结果原文搬进对话'), '要重申不搬运原文');
 });
 
@@ -845,12 +846,11 @@ await check('全部文件都读不到时报错，并提示确认子代理已写�
     );
 });
 
-await check('工具面里有检索工具与两个抓取工具，且派工是排他的', () => {
+await check('工具面里只有一个检索工具（宿主的 web_search / web_fetch 不在本插件工具面里）', () => {
     const tools = buildTools(resolveConfig({}));
     const names = tools.map((t) => t.name);
-    for (const wanted of ['office_web_search', 'office_web_fetch', 'office_search_run', 'office_search_dispatch', 'office_parse_findings']) {
-        assert.ok(names.includes(wanted), `工具面缺 ${wanted}`);
-    }
+    assert.deepEqual(names, ['office_help', 'office_run', 'office_memory', 'office_search_dispatch'], '第一百三十六轮检索三合一，工具面只剩四个');
+    assert.ok(!names.includes('web_search') && !names.includes('web_fetch'), '宿主的联网工具由 tool-web 提供，不该在这里重复注册');
     assert.ok(!names.includes('office_search_brief'), '第七十轮起 brief 已并进 dispatch，不该再注册');
     const dispatch = tools.find((t) => t.name === 'office_search_dispatch');
     assert.equal(dispatch.isConcurrencySafe(), false, '派工要写文件，不能并发跑');
@@ -864,7 +864,7 @@ await check('站点优先：查询先被限定到清单站点，命中的来源�
         'scholar.google.com': [{ url: 'https://scholar.google.com/citations?x=1', title: 'Google 学术条目' }],
     });
     const tools = buildTools(siteTestConfig({ maxPerCall: 2 }), cordisLikeCtx({ web: seam }));
-    const tool = tools.find((t) => t.name === 'office_web_search');
+    const tool = tools.find((t) => t.name === 'office_search_dispatch');
     const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
     const value = await tool.execute({ queries: ['某主题', '另一主题'] }, exec);
 
@@ -883,7 +883,7 @@ await check('站点优先：查询先被限定到清单站点，命中的来源�
 await check('站点优先：限定轮全空时退回泛搜，并点名哪些站点空手', async () => {
     const seam = siteAwareSeam({ 'arxiv.org': [], 'scholar.google.com': [] });
     const tools = buildTools(siteTestConfig({ maxPerCall: 2 }), cordisLikeCtx({ web: seam }));
-    const tool = tools.find((t) => t.name === 'office_web_search');
+    const tool = tools.find((t) => t.name === 'office_search_dispatch');
     const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
     const value = await tool.execute({ queries: ['某主题'] }, exec);
 
@@ -899,7 +899,7 @@ await check('站点优先：限定轮全空时退回泛搜，并点名哪些站�
 await check('站点优先：sites:false 关掉本次、点名不看清单开关、总开关关掉就不限定', async () => {
     const seam = siteAwareSeam({ 'sci-hub.se': [{ url: 'https://sci-hub.se/1', title: '镜像条目' }] });
     const tools = buildTools(siteTestConfig({ maxPerCall: 3 }), cordisLikeCtx({ web: seam }));
-    const tool = tools.find((t) => t.name === 'office_web_search');
+    const tool = tools.find((t) => t.name === 'office_search_dispatch');
     const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
 
     const off = await tool.execute({ queries: ['某主题'], sites: false }, exec);
@@ -913,17 +913,17 @@ await check('站点优先：sites:false 关掉本次、点名不看清单开关�
 
     // 总开关关掉：不传 sites 就不限定；显式点名仍然生效（调用方的意图更具体）。
     const offTools = buildTools(siteTestConfig({ enabled: false }), cordisLikeCtx({ web: seam }));
-    const offTool = offTools.find((t) => t.name === 'office_web_search');
+    const offTool = offTools.find((t) => t.name === 'office_search_dispatch');
     const master = await offTool.execute({ queries: ['某主题'] }, exec);
     assert.deepEqual(master.sites.picked, []);
     const forced = await offTool.execute({ queries: ['某主题'], sites: 'academic' }, exec);
     assert.ok(forced.sites.picked.length > 0, '显式点名要压过总开关');
 });
 
-await check('站点优先：office_search_run 把限定与站点写进结果文件与反馈', async () => {
+await check('站点优先：office_search_dispatch 把限定与站点写进结果文件与反馈', async () => {
     const seam = siteAwareSeam({ 'arxiv.org': [{ url: 'https://arxiv.org/abs/2', title: 'arXiv 论文二' }] });
     const tools = buildTools(resolveConfig({ search: { providerOrder: ['seam'], sites: { maxPerCall: 1 } } }), cordisLikeCtx({ web: seam }));
-    const tool = tools.find((t) => t.name === 'office_search_run');
+    const tool = tools.find((t) => t.name === 'office_search_dispatch');
     const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
     const value = await tool.execute({ queries: ['某主题'], fetchPages: 0 }, exec);
 
@@ -938,13 +938,14 @@ await check('站点优先：office_search_run 把限定与站点写进结果文�
 
 // ── 假绿的三个落点（第三十三轮）──────────────────────────────────────────
 
-await check('office_web_search 的两条抓取通道都通不了时，退到宿主接缝兜底并说出来', async () => {
+await check('queries 直查的两条抓取通道都通不了时，退到宿主接缝兜底并说出来', async () => {
     // 第三十三轮的真实故障：办公 preset 不声明 tool-web，而这两个抓取工具的通道被钉成
     // ['duckduckgo','searxng'] 且关掉接缝 —— 墙内两条抓取通道一条都通不了时整条报错，
     // 组合里明明有能用的宿主 web 服务。修法是把接缝缀在顺序末尾当兜底。
     // 两条抓取通道用回环地址配置：在 SSRF 防线处当场失败，测试仍然完全离线。
     const config = resolveConfig({
         search: {
+            providerOrder: ['duckduckgo', 'searxng', 'seam'],
             providers: {
                 duckduckgo: { baseURL: 'http://127.0.0.1:1' },
                 searxng: { baseURL: 'http://127.0.0.1:1' },
@@ -952,7 +953,7 @@ await check('office_web_search 的两条抓取通道都通不了时，退到宿�
         },
     });
     const tools = buildTools(config, cordisLikeCtx({ web: fakeSeam() }));
-    const tool = tools.find((t) => t.name === 'office_web_search');
+    const tool = tools.find((t) => t.name === 'office_search_dispatch');
     const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
     const value = await tool.execute({ queries: ['某事件'] }, exec);
     assert.equal(value.ok, true, '抓取通道全灭时不该整条失败');
@@ -1003,11 +1004,11 @@ await check('「未找到」不是一条结论：解析与摘要都不许把它�
     assert.ok(digest.text.includes('先确认检索通道是通的'), '要给出可执行的下一步，而不是让模型去改格式');
 });
 
-// ── 内置检索直查（office_search_run） ──────────────────────────────────────
+// ── 内置检索直查（office_search_dispatch） ──────────────────────────────────────
 
-await check('office_search_run 直查：走内置通道、落盘、只回紧凑清单', async () => {
+await check('office_search_dispatch 直查：走内置通道、落盘、只回紧凑清单', async () => {
     const tools = buildTools(resolveConfig(SEAM_ONLY), cordisLikeCtx({ web: fakeSeam() }));
-    const tool = tools.find((t) => t.name === 'office_search_run');
+    const tool = tools.find((t) => t.name === 'office_search_dispatch');
     const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
     const value = await tool.execute({ queries: ['某事件 通报', '某事件 争议'] }, exec);
 
@@ -1029,10 +1030,10 @@ await check('office_search_run 直查：走内置通道、落盘、只回紧凑�
     assert.ok(existsSync(join(root, '我的检索', '结果.md')), 'out 指定的路径要真的写出来');
 });
 
-await check('office_search_run 的落盘文件能被 office_parse_findings 读（格式接得上）', async () => {
+await check('office_search_dispatch 的落盘文件能被 office_search_dispatch 读（格式接得上）', async () => {
     const tools = buildTools(resolveConfig(SEAM_ONLY), cordisLikeCtx({ web: fakeSeam() }));
-    const run = tools.find((t) => t.name === 'office_search_run');
-    const parse = tools.find((t) => t.name === 'office_parse_findings');
+    const run = tools.find((t) => t.name === 'office_search_dispatch');
+    const parse = tools.find((t) => t.name === 'office_search_dispatch');
     const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
     const value = await run.execute({ queries: ['某事件 通报'] }, exec);
     const digest = await parse.execute({ paths: [value.file], topic: '某事件' }, exec);
@@ -1040,22 +1041,22 @@ await check('office_search_run 的落盘文件能被 office_parse_findings 读�
     assert.ok(digest.text.includes('到手结论'), '解析要真的抽出结论');
 });
 
-await check('office_search_run 在通道不可用时说清原因，而不是静默返回空', async () => {
+await check('office_search_dispatch 在通道不可用时说清原因，而不是静默返回空', async () => {
     // 指名一条没配好的通道：这时才真的「一条都不行」（auto 下还有免 Key 的通道可试）。
     const config = resolveConfig({ search: { provider: 'deepseek-api', providers: { 'deepseek-api': { apiKeyEnv: 'OFFICE_TEST_MISSING_KEY' } } } });
     const tools = buildTools(config, cordisLikeCtx({}));
-    const tool = tools.find((t) => t.name === 'office_search_run');
+    const tool = tools.find((t) => t.name === 'office_search_dispatch');
     const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
     await assert.rejects(() => tool.execute({ queries: ['某事件'] }, exec), /内置检索用不了/);
     await assert.rejects(() => tool.execute({ queries: [] }, exec), /queries 不能为空/);
 });
 
-await check('office_search_run 能按次点名通道，并在反馈里写出用的是哪条', async () => {
+await check('office_search_dispatch 能按次点名通道，并在反馈里写出用的是哪条', async () => {
     // 免 Key 的兜底通道：auto 顺序里最后一条，但**明文点名**时只走它。
     const seam = fakeSeam();
     const config = resolveConfig({});
     const tools = buildTools(config, cordisLikeCtx({ web: seam }));
-    const tool = tools.find((t) => t.name === 'office_search_run');
+    const tool = tools.find((t) => t.name === 'office_search_dispatch');
     const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
     const value = await tool.execute({ queries: ['某事件'], provider: 'seam', fetchPages: 0 }, exec);
     assert.equal(value.ok, true, value.text);
@@ -1096,7 +1097,7 @@ await check('内置通道把取正文失败按分类写进渠道文件（原先�
     assert.ok(text.includes('别重试同一个地址'), '要给可执行的下一步');
 });
 
-await check('office_search_run 把取正文失败摆到反馈里，不再静默跳过', async () => {
+await check('office_search_dispatch 把取正文失败摆到反馈里，不再静默跳过', async () => {
     // 接缝能搜到来源、但取正文失败；来源用 IP 字面量，好让自带兜底在
     // SSRF 防线处就停住 —— 默认测试套件不许真的联网（连 DNS 都不该发）。
     const seam = {
@@ -1108,7 +1109,7 @@ await check('office_search_run 把取正文失败摆到反馈里，不再静默�
         },
     };
     const tools = buildTools(resolveConfig(SEAM_ONLY), cordisLikeCtx({ web: seam }));
-    const tool = tools.find((t) => t.name === 'office_search_run');
+    const tool = tools.find((t) => t.name === 'office_search_dispatch');
     const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
     const value = await tool.execute({ queries: ['某事件'] }, exec);
 
@@ -1118,21 +1119,21 @@ await check('office_search_run 把取正文失败摆到反馈里，不再静默�
     assert.ok(text.includes('这些来源没取到正文'), '结果文件里也要留一笔，供第三步解析时看到');
 });
 
-await check('office_search_run 能被设置页关掉', () => {
-    const tools = buildTools(resolveConfig({ tools: { office_search_run: false } }));
-    assert.ok(!tools.map((t) => t.name).includes('office_search_run'));
-    assert.ok(tools.map((t) => t.name).includes('office_search_dispatch'), '关一个不该连带关别的');
+await check('office_search_dispatch 能被设置页关掉', () => {
+    const tools = buildTools(resolveConfig({ tools: { office_search_dispatch: false } }));
+    assert.ok(!tools.map((t) => t.name).includes('office_search_dispatch'));
+    assert.ok(tools.map((t) => t.name).includes('office_memory'), '关一个不该连带关别的');
 });
 
 await check('office_help 的 search 话题讲清了两步与分流规则', async () => {
     const help = await buildHelp('search');
     assert.equal(help.topic, 'search');
-    for (const wanted of ['office_search_dispatch', 'office_parse_findings', '提纲', '茧房', '泛搜']) {
+    for (const wanted of ['office_search_dispatch', 'office_search_dispatch', '提纲', '茧房', '泛搜']) {
         assert.ok(help.text.includes(wanted), `search 话题缺 ${wanted}`);
     }
     // 第二十九轮起内置通道也能吃 PDF、出口代理可在设置页填，第三十轮起抓取工具
     // 也进了工具面 —— 这些事实都要在检索这一页里说清，否则模型不知道还有别的路可走。
-    for (const wanted of ['office_web_search', 'office_web_fetch', 'PDF', '出口代理']) {
+    for (const wanted of ['web_search', 'web_fetch', 'PDF', '出口代理']) {
         assert.ok(help.text.includes(wanted), `search 话题缺新事实：${wanted}`);
     }
     const index = await buildHelp('');
@@ -1171,49 +1172,38 @@ await check('派工路径数与渠道数对不上：错误里给算出来的差�
         '形状行里的路径条数必须正好等于渠道数（可照抄 = 不用自己再数）');
 });
 
-await check('office_search_* 三件：首句写清「链路哪一段、输入从哪来」（18-11）', () => {
-    const tools = buildTools(resolveConfig({}));
-    const firstSentenceOf = (name) => String(tools.find((t) => t.name === name)?.description ?? '').split('。')[0];
-    // 每条通道的「首句里认得出自己」的词表。要求这些词**出现在首句**里 ——
-    // 模型选错工具最常见的原因就是名字相近而首句都在讲「做什么」。
-    const ROUTES = {
-        office_search_dispatch: ['topic', '出提纲', 'briefPath'],
-        office_parse_findings: ['收口', 'paths', '摘要'],
-        office_search_run: ['旁路', '直查', '来源清单'],
-    };
-    for (const [name, words] of Object.entries(ROUTES)) {
-        const first = firstSentenceOf(name);
-        assert.ok(first.includes('输入'), `${name} 的首句要写「输入从哪来」：${first}`);
-        for (const word of words) {
-            assert.ok(first.includes(word), `${name} 的首句缺路由词「${word}」：${first}`);
-        }
+await check('office_search_dispatch：首句写清「输入从哪来」，三种用法都认得出自己（第一百三十六轮）', () => {
+    const tool = buildTools(resolveConfig({})).find((item) => item.name === 'office_search_dispatch');
+    assert.ok(tool !== undefined, 'office_search_dispatch 必须注册');
+    const description = String(tool.description);
+    const first = description.split('。')[0];
+    assert.ok(first.includes('输入'), '首句要写「输入从哪来」：' + first);
+    for (const word of ['topic', 'queries', 'paths']) {
+        assert.ok(first.includes(word), '首句缺路由词：' + word);
     }
-    // 名字混淆测试：15 条请求，每条只差一个词；用上面那套词表当路由器，
-    // 断言**有且只有**一个工具命中，且命中正确的那一个。
+    // 名字混淆测试：15 条请求，每条只差一个词；三种用法各自的关键词都要能在描述里认回来。
     const CASES = [
-        ['给个 topic，自动出提纲并逐渠道跑', 'office_search_dispatch'],
-        ['topic 直入：出提纲落盘再执行', 'office_search_dispatch'],
-        ['按内容类型出提纲，渠道覆盖检索', 'office_search_dispatch'],
-        ['复用 briefPath 重跑渠道检索', 'office_search_dispatch'],
-        ['照上一轮的 briefPath 改渠道重跑', 'office_search_dispatch'],
-        ['把结果文件收口成一份摘要', 'office_parse_findings'],
-        ['用 paths 读回摘要', 'office_parse_findings'],
-        ['写文档前先收口', 'office_parse_findings'],
-        ['最后一段：收口成摘要', 'office_parse_findings'],
-        ['把派工的产物读成摘要', 'office_parse_findings'],
-        ['直查一轮，不用提纲', 'office_search_run'],
-        ['旁路查一下，只要来源清单', 'office_search_run'],
-        ['给几条查询直查一轮', 'office_search_run'],
-        ['旁路直查，落盘取证', 'office_search_run'],
-        ['只查一两个事实点，走旁路', 'office_search_run'],
+        ['给个 topic，自动出提纲并逐渠道跑', '提纲'],
+        ['topic 直入：出提纲落盘再执行', '提纲'],
+        ['按内容类型出提纲，渠道覆盖检索', '提纲'],
+        ['复用 briefPath 重跑渠道检索', 'briefPath'],
+        ['照上一轮的 briefPath 改渠道重跑', 'briefPath'],
+        ['把结果文件收口成一份摘要', '摘要'],
+        ['用 paths 读回摘要', '摘要'],
+        ['写文档前先收口', 'paths'],
+        ['最后一段：收口成摘要', '摘要'],
+        ['把派工的产物读成摘要', '摘要'],
+        ['直查一轮，不用提纲', '直查'],
+        ['旁路查一下，只要来源清单', '直查'],
+        ['给几条查询直查一轮', '直查'],
+        ['旁路直查，落盘取证', '直查'],
+        ['只查一两个事实点，走旁路', '直查'],
     ];
     assert.equal(CASES.length, 15, '名字混淆测试要 15 条');
-    for (const [request, expected] of CASES) {
-        const hits = Object.entries(ROUTES)
-            .filter(([, words]) => words.some((word) => request.includes(word)))
-            .map(([name]) => name);
-        assert.deepEqual(hits, [expected], `「${request}」应只命中 ${expected}，实际 ${hits.join('、') || '一个都没命中'}`);
+    for (const [request, needle] of CASES) {
+        assert.ok(description.includes(needle), '「' + request + '」对应的「' + needle + '」在描述里认不出来');
     }
+    return CASES.length + ' 条路由文案';
 });
 
 await check('配置缺失类失败指到设置页具体哪一格（18-10）', async () => {

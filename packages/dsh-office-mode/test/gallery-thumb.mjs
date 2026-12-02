@@ -7,12 +7,17 @@
  * 跑法：node test/gallery-thumb.mjs
  */
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { deflateSync } from 'node:zlib';
-import { createGallery, createPillowThumbnailer } from '../src/gallery.js';
+import { createGallery, createGalleryThumbnailer, createPillowThumbnailer, hashBytes } from '../src/gallery.js';
 import { sniffImageBytes } from '../src/image-source.js';
+
+const execFileAsync = promisify(execFile);
+const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 
 const CRC_TABLE = (() => {
     const table = new Uint32Array(256);
@@ -64,6 +69,28 @@ function pngOf(width, height) {
     ]);
 }
 
+// AVIF 最小样本：ftyp + meta/iprp/ipco/ispe（只够嗅探读宽高，不解码）。
+function boxOf(type, payload) {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(8 + payload.length, 0);
+    head.write(type, 4, 'ascii');
+    return Buffer.concat([head, payload]);
+}
+
+function fullBoxOf(type, payload) {
+    return boxOf(type, Buffer.concat([Buffer.alloc(4), payload]));
+}
+
+function avifOf(width, height) {
+    const ispe = Buffer.alloc(8);
+    ispe.writeUInt32BE(width, 0);
+    ispe.writeUInt32BE(height, 4);
+    const ftyp = boxOf('ftyp', Buffer.concat([
+        Buffer.from('avif', 'ascii'), Buffer.alloc(4), Buffer.from('mif1miaf', 'ascii'),
+    ]));
+    return Buffer.concat([ftyp, fullBoxOf('meta', boxOf('iprp', boxOf('ipco', fullBoxOf('ispe', ispe))))]);
+}
+
 const root = await mkdtemp(join(tmpdir(), 'dsh-gallery-thumb-'));
 const source = join(root, 'big.png');
 await writeFile(source, pngOf(1200, 800));
@@ -91,6 +118,74 @@ if (probe.ok !== true) {
     const status = await gallery.status();
     assert.equal(status.counts.withThumb, 1);
     console.log('ok   真实 Pillow 缩略图：' + sniffed.width + '×' + sniffed.height + '，' + thumbBytes.length + ' 字节');
-    console.log('1/1 passed');
+
+    // AVIF：Pillow 能读就照常出缩略图；读不了（Pillow 11.1 没有 AVIF 支持、也没装插件）
+    // 就必须只存原图、thumb 记 null —— 不能拿原图顶替缩略图。
+    const avifBytes = avifOf(640, 480);
+    const avifPath = join(root, 'sample.avif');
+    await writeFile(avifPath, avifBytes);
+    const avifProbe = await thumbnailer({ sourcePath: avifPath, targetPath: join(root, 'probe-avif.jpg'), maxSide: 48 });
+    const avifAdded = await gallery.addFromPath(avifPath);
+    assert.equal(avifAdded.ok, true, JSON.stringify(avifAdded));
+    assert.equal(avifAdded.item.mediaType, 'image/avif');
+    assert.equal(avifAdded.item.width, 640);
+    assert.equal(avifAdded.item.height, 480);
+    const originalAvif = await readFile(join(gallery.root, 'originals', hashBytes(avifBytes) + '.avif'));
+    assert.equal(hashBytes(originalAvif), hashBytes(avifBytes), '原图字节必须原样保存');
+
+    if (avifProbe.ok === true) {
+        assert.match(String(avifAdded.item.thumb ?? ''), /^thumbs\/[0-9a-f]{64}\.jpg$/, 'Pillow 能读 AVIF 时应有真缩略图');
+        const avifThumb = await readFile(join(gallery.root, avifAdded.item.thumb));
+        assert.equal(sniffImageBytes(avifThumb)?.mime, 'image/jpeg');
+        console.log('ok   Pillow 能读 AVIF：已生成真 JPEG 缩略图');
+    } else {
+        assert.equal(avifAdded.item.thumb, null, 'Pillow 读不了 AVIF 时 thumb 必须是 null');
+        assert.equal(avifAdded.thumb.ok, false, '失败原因要如实回执');
+        assert.ok(String(avifAdded.thumb.reason ?? '').length > 0, '失败原因不能为空');
+        assert.match(String(avifAdded.thumb.reason), /Pillow/);
+        const why = String(avifProbe.reason ?? '').replace(/\s+/g, ' ').slice(0, 80);
+        console.log('ok   Pillow 读不了 AVIF（' + why + '…）：原图照存、thumb=null');
+    }
+    // ffmpeg 真解码：上面的 sample.avif 只是「够嗅探」的壳，ffmpeg 也解不了。
+    // 这里用 ffmpeg 从 PNG 编一张真 AVIF，再验证组合缩略图器（AVIF 先 ffmpeg）
+    // 能生成真 JPEG。CI 没有 ffmpeg / 没有 AV1 编码器时明确跳过。
+    let ffmpegUsable = false;
+    try {
+        await execFileAsync(FFMPEG, ['-version'], { timeout: 10000, windowsHide: true });
+        ffmpegUsable = true;
+    } catch {
+        console.log('skip：本机没有 ffmpeg，真 AVIF 缩略图未测（组合器会如实回执失败）');
+    }
+    if (ffmpegUsable) {
+        const realAvif = join(root, 'real.avif');
+        let encoded = false;
+        try {
+            await execFileAsync(FFMPEG, [
+                '-hide_banner', '-v', 'error', '-y',
+                '-i', source,
+                '-c:v', 'libaom-av1', '-crf', '32', '-still-picture', '1', '-frames:v', '1',
+                realAvif,
+            ], { timeout: 60000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 });
+            encoded = true;
+        } catch (error) {
+            console.log('skip：ffmpeg 没有可用的 AV1 编码器，真 AVIF 缩略图未测（' + String(error?.message ?? error).slice(0, 80) + '…）');
+        }
+        if (encoded) {
+            const combo = createGalleryThumbnailer({ ffmpeg: { ffmpeg: FFMPEG } });
+            const comboProbe = await combo({ sourcePath: realAvif, targetPath: join(root, 'probe-real-avif.jpg'), maxSide: 480 });
+            assert.equal(comboProbe.ok, true, JSON.stringify(comboProbe));
+            const realGallery = createGallery({ root: join(root, 'gallery-real-avif'), cwd: root, roots: [root], thumbnailer: combo });
+            const realAdded = await realGallery.addFromPath(realAvif);
+            assert.equal(realAdded.ok, true, JSON.stringify(realAdded));
+            assert.equal(realAdded.item.mediaType, 'image/avif');
+            assert.match(String(realAdded.item.thumb ?? ''), /^thumbs\/[0-9a-f]{64}\.jpg$/, '真 AVIF 应由 ffmpeg 生成 JPEG 缩略图');
+            const realThumb = await readFile(join(realGallery.root, realAdded.item.thumb));
+            const realSniff = sniffImageBytes(realThumb);
+            assert.equal(realSniff?.mime, 'image/jpeg');
+            assert.ok((realSniff.width ?? 0) <= 480 && (realSniff.height ?? 0) <= 480, '缩略图长边不超过 480');
+            console.log('ok   ffmpeg 真 AVIF：已生成真 JPEG 缩略图 ' + realSniff.width + '×' + realSniff.height);
+        }
+    }
+    console.log('缩略图路径测试完成');
     await rm(root, { recursive: true, force: true });
 }

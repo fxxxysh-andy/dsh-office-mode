@@ -21,11 +21,7 @@
 #         office_help: true
 #         office_run: true
 #         office_memory: true
-#         office_web_search: true   # 网页抓取搜索（免 Key，来源直接回对话，不落盘）
-#         office_web_fetch: true    # 网页抓取取正文（PDF 交给 office.pdf 抽文本）
-#         office_search_run: true   # 内置检索直查（office_search_run）
-#         office_search_dispatch: true
-#         office_parse_findings: true
+#         office_search_dispatch: true   # 唯一检索入口：topic 提纲派工 / queries 直查落盘 / paths 读回摘要
 #       search:
 #         engine: auto              # auto = 先派子代理、跑不了用内置检索 / subagent / builtin
 #         maxParallel: 4            # 同时铺开几个检索子代理（1-8）
@@ -137,11 +133,12 @@
 # spawn_teammate；精简部署（组合里没有 dsh-base 的 subagent 行）里插件其余功能照常。
 #
 # 内置检索（src/web.js + src/web-providers.js + src/web-preprocess.js）：
-# 第三十轮起办公 preset **不声明** @deepseek-ai/dsh-tool-web（宿主的 web_search /
-# web_fetch / advanced_search / platform_search 不进办公会话），资料搜索只走本插件的
-# 通道：两个免 Key 抓取工具（office_web_search / office_web_fetch，主会话与检索子代理
-# 都用它们）+ 落盘取证的三步走。这条内置通道由此成为唯一的检索出口，在没装子代理
-# 服务的精简部署里也一样能跑。通道是**多条**，默认顺序（第三十轮）：
+# 第一百三十六轮起办公 preset **重新声明** @deepseek-ai/dsh-tool-web：快查与检索子代理
+# 的抓取走宿主的 web_search / web_fetch。本插件只留一个检索工具 office_search_dispatch
+# （按参数分派：topic 出提纲派工 / queries 直查落盘 / paths 读回摘要，原 office_search_run
+# 与 office_parse_findings 已并入），插件自带的十条通道服务 queries 直查与渠道覆盖的
+# 内置回退，在没装宿主 tool-web 或没装子代理服务的精简部署里也一样能跑。通道是**多条**，
+# 默认顺序（第六十五轮起 deepseek-api 在前）：
 #   1) duckduckgo：免 Key 抓取（抓 DuckDuckGo HTML 结果页解析，零配置可查）；
 #   2) searxng：自建 SearXNG 实例（免 Key，要填端点）；
 #   3) seam：宿主的 web 服务 ctx.web（兜底；它带来公网地址校验、地址钉死、体积与
@@ -159,10 +156,10 @@
 #   样板也删掉，拿清洗后的文本判会把「目标站拒绝」误判成「正文几乎为空」）。
 #   第二十九轮新增：`search.proxy` 出口代理（src/web-proxy.js：优先插件私有的
 #   undici 分派器，拿不到才退回进程级环境变量）。
-# office_search_dispatch 在 auto 引擎下先试子代理，失败（或没有 subagents 服务）就
-# 自动切到这条通道；两边写出的结果文件格式一致，office_parse_findings 一行都不用改。
-# office_search_run 还可以用 provider 参数按次点名一条通道（bocha 中文好、
-# serper 就是 Google、duckduckgo 免 Key），用 preprocess 参数按次改预处理强度。
+# office_search_dispatch 在 auto 引擎下先试子代理（子代理用宿主 web_search / web_fetch），
+# 失败（或没有 subagents 服务）就自动切到这条通道；两边写出的结果文件格式一致，
+# paths 用法一行都不用改。queries 用法还可以用 provider 参数按次点名一条通道（bocha
+# 中文好、serper 就是 Google、duckduckgo 免 Key），用 preprocess 参数按次改预处理强度。
 
 - insert:
     - id: dsh-office-mode

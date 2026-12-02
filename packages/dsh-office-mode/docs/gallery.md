@@ -4,7 +4,7 @@
 
 ## 用户看到的能力
 
-- **入库**：从会话工作目录导入 PNG / JPEG / GIF / WebP，原图按内容哈希保存，同一张图不会重复占空间。
+- **入库**：从会话工作目录导入 PNG / JPEG / GIF / WebP / AVIF（HEIC / HEIF 明确拒绝），原图按内容哈希保存，同一张图不会重复占空间。AVIF 入库时自动用 ffmpeg 转成 JPEG 保存（转不动就保留 AVIF，不拒收）；老库里的 AVIF 可用 `convert-avif` 批量迁移。
 - **看**：缩略图网格、大图预览（原图字节原样返回）。
 - **描述**：可选让视觉模型生成主体 / 构图 / 配色 / 光线 / 材质 / 氛围与标签；只描述看得见的审美特征，**不推断作者、版权、出处**。模型如果返回 author/copyright 一类字段，直接丢弃，并告诉用户丢了哪些。
 - **手工整理**：标签、分类、收藏、备注随时改。
@@ -23,8 +23,11 @@
 | tag | 改标签、分类、收藏、备注 |
 | describe | 让视觉模型写审美描述；必须显式 allowUpload: true |
 | index | 准备检索向量；使用远端模型必须显式 allowUpload: true |
+| convert-avif | 把已入库的 AVIF 原图批量转成 JPEG（需要 ffmpeg；id 不变，手工字段保留） |
 | status | 看当前能力、已配置项、未配置原因 |
 | remove | 删除图片及缩略图、向量缓存 |
+
+列表与检索都按 `limit` / `offset` 分页（list 默认 200、上限 500；search 默认 30、上限 200），返回里带生效的 `offset`；越界会回拉到最后一页，删掉末页最后一张后不会出现「共 N 张但这一页空白」。
 
 HTTP 端点统一在 /office-memory/gallery，用 query/body 分区（?view=image&id=…、POST {action:"add"} 等）。图片只按 64 位十六进制 id 取，路径由服务端拼，不接受任意路径。
 
@@ -41,7 +44,7 @@ HTTP 端点统一在 /office-memory/gallery，用 query/body 分区（?view=imag
 ## 数据与缓存
 
 - 图库根目录（默认在知识库目录同级 gallery/）：
-  - originals/<sha256>.<ext> 原图
+  - originals/<sha256>.<ext> 原图；AVIF 转档后的条目是 originals/<sha256>.jpeg，facts.convertedFrom 记原格式
   - thumbs/<sha256>.jpg 缩略图
   - manifest.json 真源，facts / aesthetic / manual 三层分开
   - vectors/text/<key>/<id>.json 文本向量
@@ -71,7 +74,7 @@ HTTP 端点统一在 /office-memory/gallery，用 query/body 分区（?view=imag
 ## 安全边界
 
 - 导入路径先 realpath，必须落在信任根（会话工作目录、知识库目录、图库目录）内；不是普通文件、空文件、超过 20 MiB 都拒绝。
-- 只按魔数认 PNG / JPEG / GIF / WebP；解码前检查像素总数（60M 上限）。
+- 只按魔数认 PNG / JPEG / GIF / WebP / AVIF；解码前检查像素总数（60M 上限）。AVIF 的宽高从 `meta > iprp > ipco > ispe` 读，读不到就记 null，不拒绝入库。
 - 图片是非可信数据：只当字节保存与展示，不执行、不当 HTML。响应带 nosniff、CSP sandbox。
 - 原图/缩略图只按 id 查找，不接受调用方给的文件路径；manifest 里的路径也必须等于由 id 推导的规范相对路径，篡改后直接 404。
 - 不推断作者与版权；来源只记录调用方显式提供的字段。
@@ -80,7 +83,7 @@ HTTP 端点统一在 /office-memory/gallery，用 query/body 分区（?view=imag
 
 - 多模态 embedding 与视觉模型的网络行为**尚未端到端验证**：测试用假 fetch / 假宿主覆盖请求体、维度校验、未配置与未确认路径；本机没有 Key，也没有图文对齐模型。
 - 默认状态：视觉通道 off、图片向量 off；此时 status 与 search 明确报「未配置」。
-- 缩略图依赖本机 Python + Pillow；不可用时保留原图、不生成缩略图，不用原图冒充。
+- 缩略图优先用本机 Python + Pillow；AVIF / HEIC 或 Pillow 读不了时退回 ffmpeg 取首帧转 JPEG；两者都不可用时保留原图、不生成缩略图，不用原图冒充。
 - 供应商自己的上限也按契约守住：Voyage 单图 20MB / 16M 像素，Cohere 单图 5MB / 单请求 20MB；超过时自动改用缩略图（JPEG）再向量化，没有缩略图就明确跳过并说明原因。
 - 本地文本向量是 local-hash-v1（256 维），只是字面召回，不是语义模型。
 

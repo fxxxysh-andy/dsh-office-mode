@@ -22,6 +22,7 @@ import assert from 'node:assert/strict';
 import { resolveConfig } from '../src/config.js';
 import {
     ARCHIVE_VOLUME_MAX_ITEMS,
+    DEFAULT_PROJECT_LIMIT_BYTES,
     createMemory,
     globalMemoryDir,
     memoryExists,
@@ -262,6 +263,24 @@ await check('容量维持按重要度次序下沉：先走更旧的 low，不动
     assert.ok(contents.some((text) => text.includes('可选项三')), '较新的 low 应当留下');
     assert.equal(added.evicted, false, '刚写的这条不该被下沉');
     assert.ok(snapshot.targets.project.used <= 500);
+});
+
+await check('容量维持按读取次序的逆序：同辈里刷新过的旧条目不先被忘掉（第一百三十八轮）', async () => {
+    const { memory } = await freshRoot({ projectLimitBytes: 500, archiveKeep: 10 });
+    await memory.mutate({ action: 'add', target: 'project', content: `必须遵守：${'要'.repeat(30)}`, importance: 'critical' });
+    await memory.mutate({ action: 'add', target: 'project', content: `可选项一：${'可'.repeat(30)}`, importance: 'low' });
+    await memory.mutate({ action: 'add', target: 'project', content: `可选项二：${'可'.repeat(30)}`, importance: 'low' });
+    await memory.mutate({ action: 'add', target: 'project', content: `可选项三：${'可'.repeat(30)}`, importance: 'low' });
+    // 同字节长度的改写：只刷新 updatedAt，不改容量压力（否则「少沉一条」也可能是省下来的字节）。
+    const replaced = await memory.mutate({ action: 'replace', oldText: '可选项一', content: `已校正项一：${'可'.repeat(30)}`, importance: 'low' });
+    assert.equal(replaced.action, 'replace');
+    // 读的时候同重要度内新的在前；忘的时候就从最旧的开始忘。时间戳是毫秒，隔开一点免得同毫秒退化。
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const added = await memory.mutate({ action: 'add', target: 'project', content: `可选项四：${'可'.repeat(30)}`, importance: 'low' });
+    const contents = (await memory.snapshot()).entries.map((entry) => entry.content);
+    assert.ok(contents.some((text) => text.includes('已校正项一')), '刚刷新过的旧条目应当留下');
+    assert.ok(!contents.some((text) => text.includes('可选项二')), '未刷新的同辈先被忘掉（按插入次序会先忘「一」）');
+    assert.equal(added.evicted, false, '刚写的这条不该被下沉');
 });
 
 await check('容量实在装不下时，如实回执「刚写的这条也被下沉了」', async () => {
@@ -1808,6 +1827,41 @@ await check('status：给出各根的计数与层开关', async () => {
     assert.deepEqual(value.stores.map((store) => store.id), ['global', 'workspace']);
     assert.equal(value.stores.find((store) => store.id === 'global').hot, 1);
     assert.equal(value.stores.find((store) => store.id === 'workspace').hot, 1);
+    // 容量分布（第一百三十八轮）：只报条数看不出「为什么下沉迫在眉睫」，要给出字节与 critical 占比。
+    const project = value.stores.find((store) => store.id === 'workspace').hotUsage.project;
+    assert.equal(project.entryCount, 1);
+    assert.ok(project.used > 0 && project.limit === DEFAULT_PROJECT_LIMIT_BYTES, JSON.stringify(project));
+    assert.equal(project.criticalBytes, 0, '这条是默认 normal，critical 字节应为 0');
+    const text = renderStatus(value);
+    assert.ok(text.includes('容量：'), text);
+    assert.ok(text.includes(`${project.used}/${project.limit} B`), text);
+    assert.ok(text.includes('critical 占 0%'), text);
+});
+
+await check('status 容量：critical 占八成以上时点名提醒「再溢出只能从 critical 里腾」', () => {
+    const text = renderStatus({
+        scope: 'both',
+        userScope: 'workspace',
+        layers: { hot: true, ledger: true, archive: true },
+        stores: [{
+            id: 'workspace',
+            dir: '.office/memory',
+            hot: 3,
+            ledger: 0,
+            archive: 0,
+            links: 0,
+            hotUsage: {
+                user: { target: 'user', entryCount: 0, used: 0, limit: 4096, criticalBytes: 0 },
+                project: { target: 'project', entryCount: 3, used: 900, limit: 1024, criticalBytes: 860 },
+            },
+        }],
+        dangling: 0,
+        tombstones: 0,
+        kb: { tiers: {} },
+    });
+    assert.ok(text.includes('critical 占 84%'), text);
+    assert.ok(text.includes('再溢出只能从 critical 里腾'), 'critical 堆满时必须说清后果');
+    assert.ok(text.includes('精简或调大上限'), text);
 });
 
 await check('status 报「可见性」口径（19-7）：根 / 目标 / 分区 / 来源档 / 没做的都在', async () => {

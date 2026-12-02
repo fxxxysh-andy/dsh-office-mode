@@ -310,7 +310,7 @@ await check('office_help：preview 话题在（默认层给签名，全文层给
     assert.match(full.text, /LibreOffice/);
     assert.match(full.text, /missingFonts/);
     const index = await buildHelp('');
-    assert.match(index.text, /preview：把自家 docx/);
+    assert.match(index.text, /preview：docx \/ xlsx \/ pptx/);
     const run = await buildHelp('run');
     assert.match(run.text, /office\.preview/, 'run 默认层要提到预览入口');
     return '默认层 + 全文层 + 索引';

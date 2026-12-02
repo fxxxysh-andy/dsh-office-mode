@@ -408,7 +408,7 @@ export function imageInfo(filePath, env) {
         return {
             ok: false,
             path: display,
-            reason: '不是认得的位图（只按魔数认 PNG / JPEG / GIF / WebP；SVG、TIFF、BMP 这些不做元信息）。',
+            reason: '不是认得的位图（只按魔数认 PNG / JPEG / GIF / WebP / AVIF；SVG、TIFF、BMP 这些不做元信息）。',
         };
     }
     const width = Number.isFinite(sniffed.width) ? sniffed.width : null;

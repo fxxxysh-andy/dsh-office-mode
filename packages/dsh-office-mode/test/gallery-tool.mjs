@@ -154,6 +154,27 @@ await check('list / search：返回图片路径，标签命中并给分项分', 
     assert.match(text, /找到 1 张/);
     assert.match(text, /分数：/);
     assert.match(text, /标签/);
+
+    const miss = await executeGalleryAction({ op: 'search', query: '完全不存在' }, deps);
+    const missText = renderGalleryValue(miss);
+    assert.match(missText, /扫了 1 张候选/, '非空库零命中要写出扫描数');
+    assert.match(missText, /没有一张命中/);
+});
+
+await check('search：空图库要直说「图库是空的（0 张）」', async () => {
+    const empty = createGallery({
+        root: join(root, 'empty-gallery'),
+        cwd: work,
+        roots: [work],
+        thumbnailer: null,
+        config: { textEmbedding: { mode: 'off' } },
+    });
+    const value = await executeGalleryAction({ op: 'search', query: '巨构' }, { galleryFor: () => empty });
+    assert.equal(value.ok, true);
+    assert.equal(value.items.length, 0);
+    const text = renderGalleryValue(value);
+    assert.match(text, /图库是空的（0 张）/);
+    assert.match(text, /add/, '空库要告诉工具调用者怎么导入');
 });
 
 await check('tag：手工改标签/分类/收藏', async () => {

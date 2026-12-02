@@ -49,7 +49,7 @@ export const TOOL_HIDDEN_PRESETS = ['minimal'];
  *   job_*                  后台任务：办公会话是一次做完一批，不铺长期任务
  *   workflow / ralph       编排与迭代循环，属编程工作流
  *   subagent*              模型自己起子代理 / 管子代理的**工具**入口。**注意**：检索
- *                          三步走的派工不受影响 —— 它用的是宿主 `subagents` **服务**
+ *                          渠道覆盖检索的派工不受影响 —— 它用的是宿主 `subagents` **服务**
  *                          （ctx.get('subagents') + start()），不是这几个工具。
  *                          Agent Teams 的 spawn_teammate / team_task_* 也**不在**清单里：
  *                          预设没有声明要关它们（协作那一线在办公模式里是保留的）

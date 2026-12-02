@@ -102,11 +102,9 @@ export const DEFAULT_TOOLS = {
     office_help: true,
     office_run: true,
     office_memory: true,
-    office_web_search: true,
-    office_web_fetch: true,
-    office_search_run: true,
+    // 第一百三十六轮：检索只留一个入口（dispatch / run / parse 三合一），
+    // 抓取工具交给宿主 web 插件；插件自己的抓取通道仍对检索内部可见。
     office_search_dispatch: true,
-    office_parse_findings: true,
 };
 
 /**
@@ -132,13 +130,16 @@ export const DEFAULT_KB_EMBEDDING = {
     /** 本机推理服务：惰性启动、空闲退出、峰值 RSS 有硬上限（实测峰值 458–558MB）。 */
     local: {
         enabled: false,
+        /** 推理后端：auto = 标准 BERT 走 NumPy 手写前向，其它结构退回 torch。 */
+        backend: 'auto',
         /** 解释器或可执行文件；留空 = 自动探测（python3 / python / py -3 / python.exe）。 */
         command: '',
         /** 模型目录；留空 = <知识库目录>/models/bge-small-zh-v1.5。 */
         modelDir: '',
         idleTimeoutMs: 120_000,
         maxRssMb: 600,
-        startupTimeoutMs: 60_000,
+        // 第一百一十九轮：冷启动实测 45–120 秒，60 秒会在快就绪时把进程杀掉。
+        startupTimeoutMs: 180_000,
         /** 单条分块的最长 token 数；512 在 batch8 下实测 574MB，256 是 515MB 的安全档。 */
         maxLength: 256,
         threads: 2,
@@ -265,7 +266,7 @@ export const DEFAULT_MEMORY = {
 /**
  * 后台任务 Agent 的模型路由（C9）。
  *
- * 办公插件里的「后台任务」只有一处：检索三步走的派工子代理。inherit 跟随主
+ * 办公插件里的「后台任务」只有一处：渠道覆盖检索的派工子代理。inherit 跟随主
  * 会话的模型；fixed 时给子代理指定一个模型 id（留空按 inherit 处理）。
  */
 export const DEFAULT_SUBAGENT_MODEL = { mode: 'inherit', provider: '', model: '' };
@@ -335,7 +336,7 @@ export const DEFAULT_SEARCH = {
      *
      * 三方检索 API（openai / tavily / brave / bocha / exa / serper）不进默认
      * 顺序 —— 要用就在设置页把 providerOrder 加回去，或用 provider 参数按次点名
-     * （office_search_run({ provider: 'bocha' })）。
+     * （office_search_dispatch({ provider: 'bocha' })）。
      */
     providerOrder: ['deepseek-api', 'seam', 'duckduckgo', 'searxng'],
     /**
@@ -642,6 +643,7 @@ function resolveLocalEmbedding(raw) {
     const local = DEFAULT_KB_EMBEDDING.local;
     return {
         enabled: bool(source.enabled, local.enabled),
+        backend: oneOf(source.backend, ['auto', 'numpy', 'torch'], local.backend),
         command: text(source.command),
         modelDir: text(source.modelDir),
         idleTimeoutMs: positiveInt(source.idleTimeoutMs, local.idleTimeoutMs, 5_000, 3_600_000),
@@ -775,10 +777,39 @@ export function resolveConfig(raw) {
         throw new Error('injectGuide 必须是布尔值。');
     }
 
-    const cacheDir = text(config.cacheDir) || text(process.env[CACHE_DIR_ENV]) || CACHE_DIR;
+    // 文档参数有两套写法：设置页写 documents.*（schema 只暴露这一组），组合层
+    // 仍可用顶层同名字段（旧写法）。两边都在时按字段取：设置页的值若仍是默认值，
+    // 就让顶层配置（以及环境变量）生效；用户真改过才覆盖 —— 否则 schema 的默认值
+    // 会把组合层配置整片顶掉。
+    const rawDocuments = config.documents !== null && typeof config.documents === 'object' && !Array.isArray(config.documents)
+        ? config.documents
+        : {};
+    const documentDefaults = {
+        defaultTheme: DEFAULT_THEME_ID,
+        scriptTimeoutMs: DEFAULT_SCRIPT_TIMEOUT_MS,
+        maxScriptChars: DEFAULT_MAX_SCRIPT_CHARS,
+        cacheDir: CACHE_DIR,
+        keepCache: true,
+        cacheTtlMinutes: DEFAULT_CACHE_TTL_MINUTES,
+        pdfDpi: DEFAULT_PDF_DPI,
+        pdfMaxPages: DEFAULT_PDF_MAX_PAGES,
+        pdfEngine: DEFAULT_PDF_ENGINE,
+        texEngine: DEFAULT_TEX_ENGINE,
+        texTimeoutMs: DEFAULT_TEX_TIMEOUT_MS,
+        texTemplateDir: '',
+    };
+    const documentOption = (key) => {
+        const nested = rawDocuments[key];
+        if (nested === undefined) return config[key];
+        // 默认值不盖顶层：设置页没动过这一项时，组合层与环境变量仍然优先。
+        if (nested === documentDefaults[key]) return config[key];
+        return nested;
+    };
+
+    const cacheDir = text(documentOption('cacheDir')) || text(process.env[CACHE_DIR_ENV]) || CACHE_DIR;
     // 默认主题 = 素色网格：不传 theme 时产出「什么都没加」的文档，
     // 要配色得显式选主题（配置项或 create({theme})）。
-    const themeRaw = (text(config.defaultTheme) || text(process.env[THEME_ENV]) || DEFAULT_THEME_ID).toLowerCase();
+    const themeRaw = (text(documentOption('defaultTheme')) || text(process.env[THEME_ENV]) || DEFAULT_THEME_ID).toLowerCase();
     const known = THEMES.map((theme) => theme.id);
     if (!known.includes(themeRaw)) {
         throw new Error(`defaultTheme 只支持：${known.join(' / ')}`);
@@ -909,24 +940,24 @@ export function resolveConfig(raw) {
 
     return {
         cacheDir,
-        scriptTimeoutMs: positiveInt(config.scriptTimeoutMs, DEFAULT_SCRIPT_TIMEOUT_MS, 1_000, 600_000),
+        scriptTimeoutMs: positiveInt(documentOption('scriptTimeoutMs'), DEFAULT_SCRIPT_TIMEOUT_MS, 1_000, 600_000),
         defaultTheme: themeRaw,
-        maxScriptChars: positiveInt(config.maxScriptChars, DEFAULT_MAX_SCRIPT_CHARS, 1_000, 4_000_000),
+        maxScriptChars: positiveInt(documentOption('maxScriptChars'), DEFAULT_MAX_SCRIPT_CHARS, 1_000, 4_000_000),
         injectGuide: config.injectGuide === true,
         // keepCache：调用结束后**是否保留**缓存目录里的中间文件。
         // 2026-09-23 起默认保留 —— 清掉就没有跨调用复用（PDF 页面图渲染一次、
         // 下一步 read_image 就读不到了）。要恢复「每次调用结束都清空」就设 false。
-        keepCache: bool(config.keepCache, true),
-        cacheTtlMinutes: positiveInt(config.cacheTtlMinutes, DEFAULT_CACHE_TTL_MINUTES, 0, 43_200),
+        keepCache: bool(documentOption('keepCache'), true),
+        cacheTtlMinutes: positiveInt(documentOption('cacheTtlMinutes'), DEFAULT_CACHE_TTL_MINUTES, 0, 43_200),
         cacheMaxBytes: positiveInt(config.cacheMaxBytes, DEFAULT_CACHE_MAX_BYTES, 1_000_000, 8 * 1024 * 1024 * 1024),
-        pdfDpi: positiveInt(config.pdfDpi, DEFAULT_PDF_DPI, 36, 400),
-        pdfMaxPages: positiveInt(config.pdfMaxPages, DEFAULT_PDF_MAX_PAGES, 1, 500),
-        pdfEngine: pdfEngine(config.pdfEngine),
+        pdfDpi: positiveInt(documentOption('pdfDpi'), DEFAULT_PDF_DPI, 36, 400),
+        pdfMaxPages: positiveInt(documentOption('pdfMaxPages'), DEFAULT_PDF_MAX_PAGES, 1, 500),
+        pdfEngine: pdfEngine(documentOption('pdfEngine')),
         // LaTeX：编译入口、超时、模板目录。texTemplateDir 留空时自动探测
         // （配置 → 环境变量 → 工作目录里的 thuthesis* → TeX Live 自带）。
-        texEngine: texEngine(config.texEngine),
-        texTimeoutMs: positiveInt(config.texTimeoutMs, DEFAULT_TEX_TIMEOUT_MS, 30_000, 1_800_000),
-        texTemplateDir: text(config.texTemplateDir) || text(process.env[TEX_TEMPLATE_ENV]),
+        texEngine: texEngine(documentOption('texEngine')),
+        texTimeoutMs: positiveInt(documentOption('texTimeoutMs'), DEFAULT_TEX_TIMEOUT_MS, 30_000, 1_800_000),
+        texTemplateDir: text(documentOption('texTemplateDir')) || text(process.env[TEX_TEMPLATE_ENV]),
         tools,
         search,
         memory,

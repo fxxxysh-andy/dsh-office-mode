@@ -44,8 +44,12 @@ function tagsLine(item) {
 function itemLine(item, gallery) {
     const title = item.name || item.description || item.aesthetic?.summary || item.aesthetic?.subject || item.note || shortId(item.id);
     const parts = [];
-    parts.push('- ' + title + '（' + shortId(item.id) + '，' + item.width + '×' + item.height + '，' + item.mediaType + '）');
-    parts.push('  路径：' + join(gallery.root, 'originals', item.id + '.' + (item.mediaType === 'image/jpeg' ? 'jpeg' : item.mediaType.replace('image/', ''))));
+    parts.push('- ' + title + '（' + shortId(item.id) + '，' + item.width + '×' + item.height + '，' + item.mediaType
+        + (asText(item.convertedFrom) === '' ? '' : '；由 ' + String(item.convertedFrom).replace('image/', '').toUpperCase() + ' 转存') + '）');
+    // 用 manifest 里的规范相对路径，不拿 mediaType 猜扩展名：老条目、转格式过的
+    // 条目（AVIF → JPEG）都按真实文件说话，避免工具回执给一个不存在的路径。
+    const originalRel = asText(item.original) || ('originals/' + item.id + '.' + (item.mediaType === 'image/jpeg' ? 'jpeg' : asText(item.mediaType).replace('image/', '')));
+    parts.push('  路径：' + join(gallery.root, originalRel));
     if (item.thumb) parts.push('  缩略图：' + join(gallery.root, item.thumb));
     if (asText(item.folder) !== '') parts.push('  文件夹：' + item.folder);
     const tags = tagsLine(item);
@@ -153,11 +157,24 @@ export function renderGalleryValue(value) {
     if (value.op === 'remove') {
         return '已删除 ' + shortId(value.removed) + '（原图、缩略图与向量缓存一并清理）。';
     }
+    if (value.op === 'convert-avif') {
+        if (value.ok === false) return 'AVIF 转 JPEG 没有完成：' + asText(value.error || '原因未知') + '（原图保留）。';
+        return 'AVIF 转 JPEG：扫描 ' + Number(value.scanned ?? 0) + ' 张，转换 ' + Number(value.converted ?? 0) + ' 张'
+            + (Array.isArray(value.failed) && value.failed.length > 0 ? '，失败 ' + value.failed.length + ' 张' : '') + '。'
+            + (asText(value.note) !== '' ? '\n' + value.note : '');
+    }
     const items = Array.isArray(value.items) ? value.items : [];
+    const library = value.library !== null && typeof value.library === 'object' ? value.library : null;
     if (items.length === 0) {
-        return value.op === 'search'
-            ? '图库里没有匹配的图片。' + (Array.isArray(value.notes) ? '\n' + value.notes.join('\n') : '')
-            : '图库还是空的：用 add 从工作目录导入图片。';
+        if (value.op !== 'search') return '图库还是空的：用 add 从工作目录导入图片。';
+        const total = Number(library?.total ?? 0);
+        const candidates = Number(library?.candidates ?? 0);
+        const lead = total === 0
+            ? '图库是空的（0 张）：先用 add 从工作目录导入图片，再搜。'
+            : candidates === 0
+                ? '当前筛选下没有候选图片：图库共 ' + total + ' 张，全被标签 / 分类 / 收藏 / 文件夹条件排除了。清掉筛选再搜。'
+                : '没有匹配的图片：扫了 ' + candidates + ' 张候选（图库共 ' + total + ' 张），没有一张命中。换个词，或先确认已建文本向量 / 图文向量。';
+        return lead + (Array.isArray(value.notes) ? '\n' + value.notes.join('\n') : '');
     }
     const lines = [value.op === 'search'
         ? '找到 ' + items.length + ' 张（按融合分排序）：'
@@ -210,6 +227,7 @@ export async function executeGalleryAction(rawArgs, deps = {}) {
             favorite: args.favorite,
             allowUpload: boolOf(args.allowUpload),
             limit: Number.isFinite(args.limit) ? args.limit : 12,
+            offset: Number.isFinite(args.offset) ? args.offset : 0,
         });
         return { ...found, op, gallery: { root: gallery.root } };
     }
@@ -276,6 +294,12 @@ export async function executeGalleryAction(rawArgs, deps = {}) {
         });
         return { ...indexed, op, gallery: { root: gallery.root } };
     }
+    if (op === 'convert-avif') {
+        const converted = await gallery.convertAvifItems({
+            ids: Array.isArray(args.ids) ? args.ids : [],
+        });
+        return { ...converted, op, gallery: { root: gallery.root } };
+    }
     if (op === 'remove') {
         const id = idOf(args.id);
         if (id === '') return { ok: false, op, error: '要给出图库里那张图的 id。', code: 'bad-id' };
@@ -287,6 +311,6 @@ export async function executeGalleryAction(rawArgs, deps = {}) {
         op,
         error: '不认识的 op：' + op,
         code: 'bad-op',
-        text: '可用 op：list / search / add / tag / folder-list / folder-create / folder-rename / folder-remove / describe / index / status / remove。',
+        text: '可用 op：list / search / add / tag / folder-list / folder-create / folder-rename / folder-remove / describe / index / status / remove / convert-avif。',
     };
 }

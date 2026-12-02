@@ -16,7 +16,7 @@ manifest 是真源，SQLite 提供 FTS / 向量 / 块边 / 摘要索引）。
 
 | 问题 | 做法 |
 | --- | --- |
-| 工具太多、每次都要挑 | 只注册 `office_help` / `office_run` / `office_memory` / `office_web_search` / `office_web_fetch` 五个常用工具 |
+| 工具太多、每次都要挑 | 只注册 `office_help` / `office_run` / `office_memory` / `office_search_dispatch` 四个常用工具（快查用宿主的 `web_search` / `web_fetch`） |
 | 写法和细节占满上下文 | 用 `office_help` 按需取，不查不给 |
 | 改一处文字要来回好几次 | `office_run` 里一次批量替换，只写一次盘 |
 | 生成的文档"能用但难看" | 主题模板 + 排版测量，写盘前就报溢出风险 |
@@ -92,19 +92,14 @@ preset-check 红；preset 引用了没人注册的变量 → 同样红），`nod
 
 **`office_memory({ action, ... })`** —— 三层记忆的读写与检索，见下文「三层记忆」。
 
-**`office_web_search({ queries })`** —— 查一个事实点（网页抓取通道，免 Key）：
-给 1–5 条查询，抓 DuckDuckGo HTML 结果页解析（配了自建 SearXNG 也会用），
-来源清单直接回到对话，不落盘、不起子代理。
+**`office_search_dispatch({ topic | queries | paths, ... })`** —— 检索入口，按参数分派三种用法：
 
-**`office_web_fetch({ url })`** —— 打开一个页面取正文（同一条抓取通道）：
-自带安全抓取（公网地址校验、只跟同源跳转、限长限时），取回的正文先过预处理；
-来源是 PDF 时交给 `office.pdf` 抽文本。
+- `queries`：直查 1–5 条查询，来源与摘录写进 `.office/search/<slug>/run.md`，聊天里只回清单；
+- `topic`：按内容类型出提纲并逐渠道派工，摘要要再用 `paths` 读回；
+- `paths`：把结果文件读成紧凑摘要（可带 `draft` 做句级引用审计）。
 
-**`office_search_run({ queries, ... })`** —— 内置检索直查：给 1–5 条查询，
-来源与摘录写进 `.office/search/<slug>/run.md`，聊天里只回一份清单。见下文「检索」。
-
-**`office_search_dispatch` / `office_parse_findings`**
-—— 按渠道的覆盖检索（出提纲并执行 → 解析回摘要），见下文「检索」一节。
+只查一个事实点、或要打开单个页面，直接用宿主的 `web_search` / `web_fetch`（办公 preset
+已声明 `tool-web`），不必绕这个入口。详见下文「检索」一节。
 
 **`office_run({ script | scriptFile, args?, purpose?, keepCache? })`** —— 一次调用执行一整段脚本。
 `script` 与 `scriptFile` 二选一：长脚本先 `office.files.write('build.js', code)` 落成一份 `.js`，
@@ -471,7 +466,7 @@ office.image.extract('旧稿.docx', { out: 'assets/旧稿-media' });
   调用方最多可放到 32 MiB）时改指缩略图。`fetch` 拿候选对象取图撞上体积上限，
   会用同一上限回退缩略图再试一次，其他错误不重试。返回的 `source.url` 是实际取到的地址。
 
-边界：`info` 只按魔数认 PNG / JPEG / GIF / WebP；`fromPage` 只解析服务端返回的 HTML
+边界：`info` 只按魔数认 PNG / JPEG / GIF / WebP / AVIF；`fromPage` 只解析服务端返回的 HTML
 （纯 JS 渲染的页面可能 0 条）；`extract` 抽得出 EMF / WMF / SVG / TIFF，但 Word / PPT 不认，
 要先转成 PNG。
 
@@ -575,7 +570,7 @@ return r.ok ? r.pdf : r.log.errors;
 
 | 层 | 装什么 | 谁写 | 怎么读 | 装满了 |
 | --- | --- | --- | --- | --- |
-| 热记忆 | 用户偏好、项目约定（小、常驻） | `office_memory` 的 `add` / `replace` / `remove` | `office_help` 与 `office_run` 的反馈里自动带投影；也可 `layer:'hot'`。读的次序是「**重要度 → 最近写入**」（`recency` 弱先验：`updatedAt` 每日衰减 0.995） | 按「重要度低、更旧」下沉到归档，并在 `MEMORY.md` 留一条指路条目（回执点名 id，`action:'sunk'` 看清单）；单条超过上限（默认 2800 字节）直接拒绝写入 |
+| 热记忆 | 用户偏好、项目约定（小、常驻） | `office_memory` 的 `add` / `replace` / `remove` | `office_help` 与 `office_run` 的反馈里自动带投影；也可 `layer:'hot'`。读的次序是「**重要度 → 最近写入**」（`recency` 弱先验：`updatedAt` 每日衰减 0.995） | 按「重要度低、更旧」下沉到归档（同重要度按**读取次序的逆序**：新的在前、忘时最旧先忘；改过的条目 `updatedAt` 刷新，不会被当旧的先忘），并在 `MEMORY.md` 留一条指路条目（回执点名 id，`action:'sunk'` 看清单）；单条超过上限（默认 2800 字节）直接拒绝写入 |
 | 台账 | 每份交付物的登记：路径、格式、主题、复检统计、结构摘要、目的 | `office_run` 写盘后**自动**登记（也可 `action:'log'` 手工补） | `office_memory({ action:'read', layer:'ledger', query })` | 超过条数上限时，最旧的一批滚成月度归档摘要 |
 | 归档 | 下沉的旧热记忆 + 滚动的旧台账（只读） | 由上面两层触发 | `office_memory({ action:'read', layer:'archive', query })` | **摘要文件**数有上限（一个月一个文件），最旧的摘要连文件一起删（唯一真正会丢东西的地方） |
 
@@ -669,7 +664,9 @@ office_memory({ action:'read', layer:'ledger', tags:['季度汇报'] })   // 台
 
 1. **Markdown 是投影，不是存储。** 直接编辑 `USER.md` / `MEMORY.md` 会在下次
    写入时被覆盖 —— 改记忆只能走 `office_memory`。
-2. **容量满了向下沉，不静默丢；下沉点名。** 下沉的条目进归档且可检索，`MEMORY.md`
+2. **容量满了向下沉，不静默丢；下沉点名。** 同一重要度内按读取次序的逆序沉（更旧先沉），
+   刷新过的条目因此晚一点被忘；`status` 报出每个目标的字节占用与 critical 占比，critical 占上限
+   ≥ 80% 时明说再溢出只能从 critical 里腾。下沉的条目进归档且可检索，`MEMORY.md`
    里留指路条目（带条数与 `action:'sunk'` 的入口）；连指路都放不下的极端容量下，才只保内容
    —— 而且**先让指路条目让位，不动 critical**（指路是 `low`，职责是服务条目）。
    写入回执会逐条点名被下沉的 id 与 60 字预览，`office_memory({ action:'sunk' })`
@@ -712,7 +709,7 @@ hash 未变只更新元数据；拿不到 `node:sqlite` 时自动退回 manifest
 | 动作 | 参数 | 说明 |
 | --- | --- | --- |
 | `kb-ingest` | `path`、`tier?` | 把工作目录里的一份文本按块入库。**同路径同内容 = 幂等**（一个字节不写）；**同路径新内容 = 换代**（旧块删掉、指向旧块的边同事务清掉、旧块 id 留墓碑） |
-| `kb-search` | `query`、`limit?`、`tier?`、`path?` | **词法检索**（第四十五轮接线）：中文按字符二元组展开，`text`（正文）与 `head`（块头）两路 BM25 各自归一化后加权（0.75 / 0.25）；命中给块 id、`span`、块头与预览；**词表零重叠即弃答**（不会端出「最像的那块」） |
+| `kb-search` | `query`、`limit?`、`tier?`、`path?` | **词法检索**（第四十五轮接线）：中文按字符二元组展开，`text`（正文）与 `head`（块头）两路 BM25 各自归一化后加权：正文 0.75、块头 0.25 起按查询词落进块头的比例最高加到 0.60（上限不反压正文）；命中给块 id、`span`、块头与预览；**词表零重叠即弃答**（不会端出「最像的那块」） |
 | `kb-list` | `limit?` | 清单：文档 id、路径、标题、块数、来源档、三档分布 |
 | `kb-read` | `id` 或 `path` | 文档 id 给整份（额度 4000 字符 / 最多 12 块，截断时明说还有几块没给）；块 id 只给那一块 |
 | `kb-drop` | `id` 或 `path` | 删掉一份文档：正文删掉、边同事务清掉、留墓碑（旧 Pack 不会再把它搬回来） |
@@ -774,7 +771,8 @@ Hugging Face → hf-mirror** 顺序试端点（国内直连优先），`HF_ENDPO
   50—100 token 专属上下文」值 −35% / −49% / −67% 的检索失败率，而它不需要任何模型调用。
 - **默认检索是词法的，嵌入是可选升级**（第四十五轮；第八十八轮补上下载与单库）：中文按
   字符二元组（bigram）展开、拉丁词与数字整词保留，排序用 BM25（k1 = 1.2 / b = 0.75），正文与
-  块头两路各自归一化后加权。配了远端 OpenAI 兼容 `/embeddings`、或启用本地 `bge-small-zh-v1.5`
+  块头两路各自归一化后加权（正文 0.75；块头从 0.25 起按查询覆盖度最高加到 0.60，上限刻意压在
+  正文之下，块头再齐也不反压正文整路命中）。配了远端 OpenAI 兼容 `/embeddings`、或启用本地 `bge-small-zh-v1.5`
   时升级成向量 + 词法混合检索；`selector.mode: "llm"` 可让独立模型从候选里挑编号，只做粗筛、
   不重排。本地权重可在设置页下载进知识库目录，启用后按需拉起本机推理进程（空闲退出），
   下载器本身只负责把文件放对位置。下载端点是
@@ -880,7 +878,7 @@ Pack（`export` / `import`）会把 kb 的清单与块正文一起搬走；导�
 用法：产物落盘之后，把**正文**（Markdown / 纯文本）当 `draft` 传给解析步：
 
 ```js
-office_parse_findings({ paths: ['.office/search/某主题/01-泛搜.md'], draft: 'docs/正文.md' })
+office_search_dispatch({ paths: ['.office/search/某主题/01-泛搜.md'], draft: 'docs/正文.md' })
 ```
 
 没过时工具结果 `ok:false`（这是**断言**，不是提示），并**带句号**点名要改的是哪几句、
@@ -1209,9 +1207,11 @@ node scripts/migrate-mnemon.mjs
 读长期记忆库用 Node 自带的 `node:sqlite`（Node 22.5+）；拿不到时只迁 runtime 部分
 并明确报警，不会整次失败。`.mnemon/` 原数据**不删** —— 回溯、核对与重迁都靠它。
 
-## 检索：插件自带联网通道
+## 检索：一个入口，三种用法
 
-六件套里的后四个工具是一条检索链路（外加一个直查入口）。它存在的理由是两件事：
+检索只留一个插件工具 `office_search_dispatch`（按参数分派 topic / queries / paths）；
+只查一个事实点、或要打开单个页面，用宿主的 `web_search` / `web_fetch`。
+插件自带的联网通道仍在，服务 `queries` 直查与渠道覆盖的内置回退。它存在的理由是两件事：
 **别让结论被单一来源钉死**，以及**别让搜索结果把主上下文灌满**。
 
 而这条链路要能跑起来，先得有个「能查」的通道 —— 这就是**多路联网通道**
@@ -1233,10 +1233,10 @@ tools.restrict() names unknown global tools "web_search", "advanced_search", …
 
 第二十九轮办公 preset 曾把 `tool-web` 加回来；**第三十轮起又收掉了**（按用户要求：
 资料搜索不走宿主工具、不走 Tavily 这类要 Key 的三方 API，回到「子代理 + 网页抓取」
-的最初设想）。现在子代理的检索与取正文改用插件自己的两个工具
-`office_web_search` / `office_web_fetch`（默认先走 DeepSeek Search API 直连，再退宿主接缝与免 Key 抓取）；
-这条通道同时还是落盘取证（office_search_run / 渠道覆盖检索）的唯一出口，
-在没装子代理服务的精简部署里也一样能跑。
+的最初设想）。**第一百三十六轮起 `tool-web` 重新声明**：快查与子代理抓取改用宿主的
+`web_search` / `web_fetch`，插件自带的十条通道退到 `office_search_dispatch({ queries })`
+直查与渠道覆盖的内置回退后面（默认仍先走 DeepSeek Search API 直连，再退宿主接缝与免 Key 抓取）；
+没装宿主 `tool-web`、或没装子代理服务的精简部署，这条通道照样能跑。
 
 ### 十条通道（第二十轮起不再只有 DeepSeek 一条路）
 
@@ -1258,7 +1258,7 @@ tools.restrict() names unknown global tools "web_search", "advanced_search", …
 先走新 Search API 直连（快、不跑辅助模型），宿主接缝第二手，免 Key 抓取兜底；
 **其他三方检索 API 不进默认顺序**——要用就显式点名（`provider: bocha`），
 或把它们加回设置页的 providerOrder。想按次点名就用
-`office_search_run({ queries: [...], provider: 'bocha' })`。
+`office_search_dispatch({ queries: [...], provider: 'bocha' })`。
 全部失败时错误里会把**每条通道的原因**分别写出来（配置缺失 / 网络不可达 / 被挡 / 没结果），
 而不是压成一句「查不到」。
 
@@ -1292,7 +1292,7 @@ search:
 
 三种模式：`article`（默认）/ `plain`（只做行级清洗）/ `off`（原样，等于回到第十八轮）。
 报告会进结果文件与反馈：`正文预处理：1 页（article 模式）：558 → 117 字符（去掉 79%；丢样板行 1、去重 1）`。
-按次改强度：`office_search_run({ queries: [...], preprocess: 'off' })`。
+按次改强度：`office_search_dispatch({ queries: [...], preprocess: 'off' })`。
 
 **哨兵读清洗前的文本**：清洗会把拦截页的样板一起删掉，拿清洗后的文本判会把
 「目标站拒绝」误判成「正文几乎为空」，而这两类失败的修法完全不同。
@@ -1357,14 +1357,14 @@ search:
 `src/web-proxy.js` 只做三件事：校验地址、装/换代理、报当前状态；`web.js` 的
 `defaultNetwork.fetch` 负责把私有分派器通过 `dispatcher` 选项挂到这一次请求上。
 
-### 直查：`office_search_run({ queries, out?, maxResults?, fetchPages?, provider?, preprocess? })`
+### 直查（`queries` 用法）：`office_search_dispatch({ queries, out?, maxResults?, fetchPages?, provider?, preprocess? })`
 
 只查一两个事实点时不必走提纲：给 1–5 条查询，插件去查、把来源与摘录写进
 `.office/search/<slug>/run.md`，聊天里只回一份紧凑清单（标题 + URL）。
 `provider` 按次点名一条通道（不传就按设置页的顺序自动挑），`preprocess` 按次改预处理强度。
 清单是线索不是结论，写进文档前按 URL 核对。
 
-### 渠道覆盖：`office_search_dispatch({ topic, type?, audience?, briefPath?, outputPaths? })`
+### 渠道覆盖（`topic` 用法）：`office_search_dispatch({ topic, type?, audience?, briefPath?, outputPaths? })`
 
 给 `topic` 就自动按内容类型出提纲并落盘（`.office/search/<主题>/brief.md`，可审计、
 可复用），随后逐渠道执行 —— 出提纲与执行两段在第七十轮合并成了一个工具。
@@ -1397,7 +1397,7 @@ search:
 按提纲逐渠道执行（自己给 `outputPaths` 时必须与渠道数一一对应）。两条通道：
 
 - **子代理通道**（默认优先）：组合里有子代理、**且工具面里真有那几个联网工具**时，
-  **每个渠道一个子代理**，各自去调 `office_web_search` / `office_web_fetch`，
+  **每个渠道一个子代理**，各自去调 `web_search` / `web_fetch`，
   把材料写进指定的结果文件。子代理只回一句「已写入 <路径>」，原文不进主上下文。
   通过 `ctx.get('subagents').start('spawn', …)` 起一次性子代理（检索有明确终点，
   等它写完再继续比后台可继续子代理好收口）；并发用简单闸门限制，默认最多 4 个。
@@ -1412,8 +1412,9 @@ search:
 在此之前这件事是靠**每个渠道各撞一次失败**才发现的，那串原始报错还会贴在**每一个渠道**
 的反馈行上 —— 模型据此写出过「本工作区会话没有联网检索工具」的 `[critical]` 记忆（session6），
 下一轮工具修好之后那条记忆就是错的。判据是**运行时**读一次工具面；第三十轮起
-子代理白名单换成了插件自己的抓取工具（`office_web_search` / `office_web_fetch`），
-只要本插件在组合里，它们就在工具面上——探针自动认出「齐备」，无需改代码。
+白名单在第一百三十六轮换回宿主的 `web_search` / `web_fetch`（preset 重新声明
+`tool-web`）——探针读的是子代理可见的真实工具面，两种装配（宿主 web 工具或
+插件自带通道）都认得出「齐备」，无需改代码。
 
 现在的做法：`missingChannelTools(ctx)` 经 **`ctx.tools.schemas(scope)`** 读一次可见的工具名
 （`tools.restrict()` 的报错本来就是拿 `restrictableNames` 比出来的，同一个来源），三态判定：
@@ -1439,10 +1440,10 @@ search:
 行为）；2026-09-25 修复，复现与守门见 `test/subagent-seam.mjs`。同理，`'subagents'`
 也不该写进模块级 `inject`——那是必需依赖，缺这个服务的精简部署会让整个插件起不来。
 两条通道都不行时（例如既没有子代理、又没有 Key），派工才会失败，并**明确指向
-Agent Teams**：按提纲逐渠道 `spawn_teammate`，写完再用 `office_parse_findings` 读回。
+Agent Teams**：按提纲逐渠道 `spawn_teammate`，写完再用 `office_search_dispatch({ paths })` 读回。
 同样地，`ctx.get('web')` 也走 `ctx.get`，取不到就退到自带 HTTP，而不是让插件起不来。
 
-### 解析：`office_parse_findings({ paths, type?, topic?, draft? })`
+### 读回摘要（`paths` 用法）：`office_search_dispatch({ paths, type?, topic?, draft? })`
 
 把结果文件读成紧凑摘要。做五件事：
 
@@ -1459,14 +1460,14 @@ Agent Teams**：按提纲逐渠道 `spawn_teammate`，写完再用 `office_parse
 
 子代理**默认加入父方的组装**（也就是办公模式那一套，含 `office_run` 等），
 所以派工时用 `toolFilter.allow` 把它裁成**极简面**——只有五个工具
-（第三十轮起检索与取正文走插件自己的抓取工具，不用宿主的 web 工具族）：
+（第一百三十六轮起检索与取正文走宿主的 `web_search` / `web_fetch`，preset 重新声明 `tool-web`）：
 
 ```js
 toolFilter: { allow: [
-  // 检索（插件的免 Key 网页抓取通道）
-  'office_web_search',
+  // 检索（宿主 web 工具；preset 已声明 tool-web）
+  'web_search',
   // 取正文（PDF 由 office.pdf 抽文本）
-  'office_web_fetch',
+  'web_fetch',
   // 读（含图片：图表 / 截图 / 扫描件）
   'read', 'read_image',
   // 写（唯一交付方式）
@@ -1476,18 +1477,17 @@ toolFilter: { allow: [
 
 | 给了 | 为什么 |
 | --- | --- |
-| `office_web_search` | 免 Key 的网页搜索（抓 DuckDuckGo HTML 解析），渠道分流规则的落点；平台渠道用 `site:` 限定 |
-| `office_web_fetch` | 打开具体页面拿原文，不只依赖搜索摘要 |
+| `web_search` | 宿主联网搜索（渠道分流规则的落点；平台渠道用 `site:` 限定） |
+| `web_fetch` | 打开具体页面拿原文，不只依赖搜索摘要（PDF 由 `office.pdf` 抽文本） |
 | `read` / `read_image` | 读文本与图片；`read_image` 让图表、截图、扫描件里的信息可读 |
 | `write` | 把结果写盘，子代理唯一的交付方式 |
 
 | 刻意不给 | 理由 |
 | --- | --- |
 | `edit` / `glob` / `grep` | 只写自己那个已知路径的结果文件，不需要改文件或满目录找文件 |
-| `office_help` / `office_run` / `office_memory` | 检索子代理不生成文档、不读写记忆 |
+| `office_help` / `office_run` / `office_memory` / `office_search_dispatch` | 检索子代理只查网页、写结果文件，不生成文档、不读写记忆 |
 | `bash` / `pwsh` | 不执行命令 |
 | 子代理与任务板 | 不派活给更下一层 |
-| 宿主的 `web_search` / `web_fetch` 等 | preset 不声明 tool-web：检索只走插件的抓取通道 |
 | `present` / `todo` / `goal` / `skill` | 与「查资料、写文件」无关 |
 
 用**白名单而不是黑名单**：以后 profile 里新装了什么工具，也不会悄悄出现在
@@ -1622,9 +1622,7 @@ toolFilter: { allow: [
 | `office_help` | 模型不再能按需查写法（不建议关，会显著增加写错 API 的概率；记忆投影也挂在这个返回值上） |
 | `office_run` | 不注册批量执行工具，办公模式退化成纯检索/写作 |
 | `office_memory` | 不注册记忆工具（`office_run` 的自动台账仍按下面的 `autoLedger` 走） |
-| `office_search_run` | 不注册内置检索直查，只能走渠道覆盖检索 |
-| `office_search_dispatch` | 不出提纲也不派工，只能直查或手工检索 |
-| `office_parse_findings` | 不解析结果文件，需要自己读文件 |
+| `office_search_dispatch` | 不注册检索入口：直查、出提纲派工、读回摘要都不能做，只能靠宿主的 `web_search` / `web_fetch` 手工查并自己读结果文件 |
 
 **关掉的工具不会出现在模型面前，也不占每次请求的 schema 开销。** 开关是
 **即时生效**的：改完立刻重建工具面，不用重启宿主。
@@ -1873,7 +1871,9 @@ toolFilter: { allow: [
 | 段内多色文字混排 | 段落写成 `runs:[{text:'重点', bold:true, color:'C00000'}, {text:'其余'}]`（形状内文字与表格单元格同样支持） |
 | 合并单元格的表格 | `deck.table({columns, rows:[[{text:'合计', colSpan:2}, 3860, '107.2%']]})` |
 | 超链接单元格 | `deck.table({rows:[[{text:'官网', link:'https://example.com'}]]})` |
-| 卡片网格 / 编号流程 / 对比双栏 / KPI | `deck.cards({title, items:[{title, body, icon}], columns:2})`、`deck.steps({items:[…]})`、`deck.compare({left, right})`、`deck.kpi({items:[{value, label, unit}]})` |
+| 卡片网格 / 编号流程 / 对比双栏 / KPI | `deck.cards({title, items:[{title, body, icon}], columns:2, fill:true})`（内容少时铺满版心）、`deck.steps({items:[…]})`、`deck.compare({left, right})`、`deck.kpi({items:[{value, label, unit}]})` |
+| 卡片自动排列 / 大小错落（第一百三十七轮） | `deck.cards({items:[…], columns:'auto'})`（按条数选列）、`deck.cards({items:[{title, body, span:2, rows:2}, …], variant:'bento'})`（首卡默认 2×2，其余按 span/rows 拼格） |
+| 换标题骨架 / 标题居中 | 任意内容页加 `chrome:'plain' \| 'accent' \| 'inverse'`、`titleAlign:'ctr'`（只换标题区，版心不动） |
 | 图+文 / 时间线 / 图标网格 | `deck.imageText({image:{path}, items:[…]})`、`deck.timeline({items:[{time, title, body}]})`、`deck.iconGrid({items:[{icon, label}]})` |
 | 目录 / 图片墙 / 阶段路线 / 四象限（第六十八轮） | `deck.agenda({title, items:[{text, desc, active}]})`（编号目录，当前章高亮）、`deck.gallery({items:[{path, caption, badge}], columns:2, ratio:0.62})`（等格图片墙）、`deck.roadmap({phases:[{label, items:[…], progress:0.6}]})`（1–5 阶段横排）、`deck.matrix({xAxis:{low:'低',high:'高'}, yAxis:{low,high}, items:[{x:0.2, y:0.8, text}]})`（2×2 象限，坐标 0–1、原点左下） |
 | 提示词面板 / 横幅色带 | `deck.panel({title, text})`、`deck.banner({text, gradient:{stops:[…], angle:0}})` |
@@ -1889,10 +1889,16 @@ toolFilter: { allow: [
 | 只改段内命中的那截文字 | `{slide:1, shape:'Bullets 1', style:{sizePt:24, text:'重点'}}`（段内多色混排时用） |
 | 挪位置 / 改尺寸 | `{slide:5, shape:'Card 2', move:{x:2, y:6}, resize:{w:8}}`（也支持相对量 `{dx,dy}` / `{dw,dh}`） |
 | 让文本框贴合内容 | `{slide:1, shape:'Bullets 1', fit:true}` |
+| 先看「哪句像 AI、哪块会压字、哪页太空」 | `office.ppt.review('汇报.pptx')` → 逐条 `{page, shape, code, severity, message, suggestion, fix?}`，只列问题；语言/版式之外还报 `SPARSE_PAGE` / `THIN_HELPER`（正文太薄），`fix` 可直接抄进 `revise` |
+| 整组对齐 | `{slide:5, shape:'Card 1', align:'top', to:'Card 2'}`（`left/right/center/top/middle/bottom`；默认对齐页边距 1.27cm 的内容框） |
+| 整组等间距 | `{slide:5, shape:['Card 1','Card 2','Card 3'], distribute:'horizontal'}`（也可给 `gapCm` 固定间距） |
 | 一次批量改多页多处 | 把若干 op 放进同一个数组，一次调用全部落地 |
 
 `slide` 选择器收页码（1 起）、`'2-5'`、`'2,4'`、`[2,3]`，省略即全篇；
-`shape` 收形状 id、形状名（`'Card 1 Body'`）或类型名（`title`/`subtitle`/…）。
+`shape` 收形状 id、形状名（`'Card 1 Body'`）、类型名（`title`/`subtitle`/…）或数组（任一命中）。
+`move` 默认整组走：写 `'Card 1'` 会连它的 `Card 1 Title/Body` 一起挪，避免「底走了、字没走」；
+只动命中的那一个写 `group:false`。`align` / `distribute` 同样按「根名 + 同名前缀子形状」成组，
+整组平移、组内相对位置不变。
 **就地改而不是重生成**：只替换命中的那段 XML，同一页其余形状、母版元素、
 备注与超链接关系一个字节都不动（这一条有断言钉住，见 `test/format-ppt-revise.mjs`）。
 一条 op 失败只进 `skipped` 并带上原因，不影响同批的其它 op；全部没生效则不落盘。
@@ -1908,7 +1914,7 @@ KPI、时间线、图标网格与结束页，由 `node test/make-reference-deck.
 
 用户这一轮的要求有两层：**文字生成要更像人**，以及**写作规划不能只有结构、要合适** —— 偏学术、困难、跃迁性的内容多花笔墨，说明性内容可以用日常比喻和放松的语句。还有一个硬要求：**能力要外带，不能只靠提示词，并且可以进行大模型测试**。
 
-落点是三块：`src/writing.js` 的确定性规划 / 自检、SDK 的 `office.writing` 五个入口、`scripts/writing-eval.mjs` 的 A/B 评测。没有新增 MCP 工具 —— 工具面已经只剩几百字节余量，而写作是「动笔前查一次」的能力，适合走 `office_help` + SDK。
+落点是三块：`src/writing.js` 的确定性规划 / 自检、SDK 的 `office.writing` 八个入口、`scripts/writing-eval.mjs` 的 A/B 评测。没有新增 MCP 工具 —— 工具面已经只剩几百字节余量，而写作是「动笔前查一次」的能力，适合走 `office_help` + SDK。
 
 ### 规划：按难度与读者收益分注意力
 
@@ -1950,6 +1956,14 @@ KPI、时间线、图标网格与结束页，由 `node test/make-reference-deck.
 - `mode:'safe'`：只删「先说结论：」等元话语前缀，把「原因不复杂：」改成「原因是」、「这个原因：」改成「这个原因，」；A1 只报不改，事实与论证不动。
 
 标定结果（24 条盲标，3 体裁 × 2 长度 × 4 条件）也写进了 `docs/办公模式第七十四轮-标定结果与规则修正-20261107.md`：clean 组 4.33 > heavy 3.17 > 人类 1.33，说明「避开套话但写具体」不自动像人；A1/A2 是仅有的高精度信号，破折号 / 长定语 / 顿号在人类稿上也会命中。**它不是检测器，也不推断作者。**
+
+### 语言体检与编辑反馈（第一百三十三轮）
+
+`office.writing.lint(text, { register, max })` 在 `deai` 的句式规则之上补结构信号：S1 小节碎片化（很多小节都不到 120 字）、S3 连接词骨架（首先 / 其次 / 最后 占满段首）、S4 段首同构（多段用同一句话开头）、S6 空泛收尾（「未来可期」但没有下一步）、S7 套话密度。每条 issue 带 `code / severity / text / span / section / suggestion`，只报 topN（默认 6），不改文件、不给分。
+
+自动接入：`office_run` 复检 `.docx` / `.pptx` / `.md` / `.txt` 时，把 `language` 摘要放进文件记录，并把前 3 条拼进 warnings；PPT 沿用逐页语言体检，Word 按段落跑同一套 `lint`。
+
+`office.writing.learn(path)` 学编辑偏好：把当前正文与本地 baseline 比，删除的填充词 / 元话语、替换后的具体表达、补进的数字与例子，聚合进 `.office/style/profile.json`；`office.writing.profile()` 看摘要，`profile({ clear: true })` 清空。`office_run` 覆盖文件时会自动学：只有「覆盖前内容 ≠ baseline」才说明用户改过，避免把模型自己的重写当成偏好。正文片段只在本机、最多 40 份、不上传、不写进三层记忆。
 
 ### 写作口径：研究里能落地的那几条
 
@@ -2140,7 +2154,7 @@ node test/memory-recall.mjs  # 召回自测：三层额度与渲染 / 中文 hit
                              #   第五十七轮 D 组：统一入口路由的「记忆够答吗」门控四档（纯判据 + read 现算）
 node test/citation.mjs       # 引用纪律（第五十七轮）：事实句词表 / 句号后的出处并回上一句 /
                              #   句级引用率与「地址对得上材料」两项算得出的指标 / correctness 照实标 null /
-                             #   落盘断言（office_parse_findings 的 draft 没过时 ok:false 并逐句点名）
+                             #   落盘断言（office_search_dispatch 的 draft 没过时 ok:false 并逐句点名）
 node test/kb.mjs             # 知识库（第四十一轮）：结构切块与 span 等式 / 幂等与换代 / 有界读取 / 删除的引用完整性 /
                              #   来源三档硬规则 / kbRefs 反查 / 冲突三态 / Pack 往返 / 跨根同名路径 /
                              #   词法检索（第四十五轮）：命中给块 id 与 span、弃答、筛选、有界、配额 /
@@ -2168,14 +2182,14 @@ node test/injection-budget.mjs  # 提示词注入预算（第十七轮）：offi
                              #   固定长句一个会话只说一次 / office_run 不回灌模型自己写的 outline /
                              #   guide 两层的「先定篇幅」与字节上限（第六十轮 新-24）
 node test/writing.mjs        # 写作规划、自检与去 AI 味（第七十三/七十五轮）：分配公式 / 深度阈值 / 目标字数精确加总 /
-                             #   套话·句长·锚点·让步信号 / 对表查重点节与平均用力 / deai 的 register/styleRef/safe / SDK 五个入口（81 项）
+                             #   套话·句长·锚点·让步信号 / 对表查重点节与平均用力 / deai 的 register/styleRef/safe / SDK 八个入口（111 项）
 node test/writing-eval.mjs   # 大模型写作 A/B（第七十三轮）：--mock 全流程 / 无 Key 时 SKIP / 127.0.0.1 假端点真 HTTP /
                              #   样本匿名、换序、限长、--judge 降级（122 项，不联网）
 node test/e2e.mjs            # 端到端：走 office_run 真实路径产出三件套并复检（含自动台账）
-node test/format-word.mjs    # 各格式模块自测（Word 2515 / Excel 322 / PPT 1500 项断言）
+node test/format-word.mjs    # 各格式模块自测（Word 2515 / Excel 322 / PPT 1523 项断言）
 node test/format-excel.mjs
 node test/format-ppt.mjs
-node test/format-ppt-revise.mjs  # PPT 就地微调：读结构 / 改文字样式位置 / 改别人的包 / 插图与抽图（153 项）
+node test/format-ppt-revise.mjs  # PPT 就地微调：读结构 / 改文字样式位置 / 改别人的包 / 插图与抽图 / 只读审阅（语言·版式·体量）与整组排版（182 项）
 node test/format-tex.mjs     # LaTeX 论文：生成项目 / 项目级复检 / 编辑 / 真实编译出 PDF（--no-compile 只测前三条）
 node test/image-export.mjs   # PPT 图片导出（第七十二轮 S-05）：统一文件环境 / 显式 out 覆盖控制 / 缓存按内容哈希分桶（33 项）
 node test/plain-default.mjs  # 默认素色网格：不传主题时 Excel/Word 没有任何背景填充
@@ -2291,8 +2305,12 @@ cscript //nologo test\probe-word-com.vbs "<绝对路径>\某文件.docx" "..\..\
   要改数据走 Office 的「编辑数据」。读回时 `stats.charts` 与 outline 都会报出来。
   Python 画 PNG 仍然有用：示意图、以及 Office 画不出来的形状。
 - PPT 的**微调**是「改形状」，不是「改结构」：`office.ppt.revise` 能改文字、字体字号颜色、
-  位置尺寸与文本框高度，也能**插入图片**（`addImage` / `office.ppt.insertImages`），
+  位置尺寸与文本框高度、整组对齐与等间距，也能**插入图片**（`addImage` / `office.ppt.insertImages`），
   但**不能增删整页、换版式、改表格结构** —— 那几件事请重新生成，或直接在 PowerPoint 里做。
+- **先审后改**：`office.ppt.review(path)` 只读列问题（语言：口号/黑话/固定句式；版式：越页/
+  文字溢出/文本框重叠；体量：SPARSE_PAGE 文字页偏空 / THIN_HELPER 卡片图标太薄），
+  每条带页码、shape id、改法与可直接抄进 revise 的 `fix`；
+  `read()` 的 warnings 也会合成一条语言体检，生成后就能看到，不用等整篇重编译。
 - 形状几何要求带 `a:xfrm`：**图片（`p:pic`）是可以 move / resize 的**（它自带
   `p:spPr/a:xfrm`，`readSlides` 会把 `editable` 报成 `false` 只是因为图片没有文本可改，
   不代表几何改不了）。组合形状（`p:grpSp`）与表格 / 图表（`p:graphicFrame`）的几何不在
@@ -2308,6 +2326,12 @@ cscript //nologo test\probe-word-com.vbs "<绝对路径>\某文件.docx" "..\..\
   要白卡片用 `F8FAFC` 这类极浅灰。
 - 封面与结束页使用主题的封面底色（彩色主题是 `primaryDark` 深底白字，素色主题是白底黑字 +
   浅灰色带），可用主题里的 `cover` 覆盖项改。
+- 字号（第一百三十七轮）：**同一角色全篇一个字号**——标题就是标题、卡片正文就是卡片正文，
+  不管长短都取同一个值。生成时先空跑一遍录下每处放得下的最小字号，定稿时再统一；某页内容
+  多到统一字号放不下，只有该处退档并进 `warnings`（带需要/可用的高度，建议删减或分页）。
+  标题区可换骨架：`chrome: 'band'`（默认）/ `'plain'` / `'accent'` / `'inverse'`，
+  `titleAlign: 'ctr'` 标题居中——只动标题区，版心与正文位置不变。
+  卡片还可 `columns:'auto'`（按条数选列）与 `variant:'bento'`（首卡 2×2、其余 `span`/`rows` 拼格）。
 - 画布通道（第五十二轮起）：版式助手页、自由绘制页与内容版式页（`bullets` / `table` / `quote` /
   `statement` / `image` / `images` / `chart`）共用同一条通道 —— `deck.bullets()` 之后调用
   `deck.banner()/panel()/shape()` 会续在同一页，只有 `cover` / `section` / `closing` 这三类

@@ -124,7 +124,7 @@ await check('默认层的 pdf / python / search / settings / memory 仍讲清关
         assert.ok(av.includes(needle), `av 默认层缺 ${needle}`);
     }
     const search = (await buildHelp('search')).text;
-    for (const needle of ['office_search_run', 'office_search_dispatch', 'office_parse_findings', '提纲', '泛搜', '茧房']) {
+    for (const needle of ['web_search', 'web_fetch', 'office_search_dispatch', '提纲', '泛搜', '茧房']) {
         assert.ok(search.includes(needle), `search 默认层缺 ${needle}`);
     }
     const settings = (await buildHelp('settings')).text;
@@ -184,7 +184,7 @@ await check('office_help(guide)：两层都讲「先定篇幅」，全文层有�
 
 // ── 2″. 写作规划（第七十三轮）──────────────────────────────────────────────
 
-await check('office_help(writing)：默认层给五个入口，全文层给分配公式、警告码与 deai 口径', async () => {
+await check('office_help(writing)：默认层给八个入口，全文层给分配公式、警告码与 deai 口径', async () => {
     const compact = (await buildHelp('writing')).text;
     const full = (await buildHelp('writing', { detail: true })).text;
     for (const needle of ['office.writing.plan', 'office.writing.audit', 'office.writing.deai', 'office.writing.signals', 'office.writing.render', 'depth', 'score', 'warnings']) {
@@ -238,11 +238,11 @@ await check('派工反馈：「不要把结果原文搬进对话」一个会话�
     const second = renderDispatch(value);
     assert.ok(first.includes('不要把结果原文搬进对话'), '第一次要给这条纪律');
     assert.ok(!second.includes('不要把结果原文搬进对话'), '第二次不再重复');
-    assert.ok(second.includes('office_parse_findings'), '第二次仍要指向下一步');
+    assert.ok(second.includes('office_search_dispatch'), '第二次仍要指向下一步');
     assert.ok(renderDispatch({ ...value, sessionId: 's-other' }).includes('不要把结果原文搬进对话'), '换一个会话要重新给');
 });
 
-await check('office_search_run：同一会话第二次的反馈明显更短，最小提醒仍在', async () => {
+await check('office_search_dispatch 的 queries 用法：同一会话第二次的反馈明显更短，最小提醒仍在', async () => {
     const seam = {
         async search(request) {
             return {
@@ -273,7 +273,7 @@ await check('office_search_run：同一会话第二次的反馈明显更短，�
     try {
         // 默认顺序里免 Key 抓取在前（会真发 HTTP）；这条用例靠假接缝，钉成 seam-only。
         const tools = buildTools(resolveConfig({ search: { providerOrder: ['seam'] } }), ctx);
-        const run = tools.find((item) => item.name === 'office_search_run');
+        const run = tools.find((item) => item.name === 'office_search_dispatch');
         const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
         const first = await run.execute({ queries: ['某事件 通报'], out: 'a.md' }, exec);
         const second = await run.execute({ queries: ['某事件 通报'], out: 'b.md' }, exec);
@@ -383,12 +383,24 @@ await check('office_search_run：同一会话第二次的反馈明显更短，�
 //   · `office_parse_findings` 的两处冗余措辞（「只有单一来源背书」→「单一来源」等）；
 //   · `office_memory` 的 `content` / `source` 里与工具描述重复的说明。
 // 净额 -29 B：两处新语义没有靠加宽预算落地，单项余量 19 B（0.4%）。
-const TOOL_SURFACE_BUDGET_BYTES = 16000;
+//
+// **第一百二十四轮：预算不动，把「先查知识库」的触发条件写进常驻描述**（实测
+// 15,960 → **15,965** / 5,494 → **5,487**）。用户点名「让模型能主动调用知识库」：
+// 原描述只讲三层记忆，recall / kb-search 藏在动作清单里，模型问资料时直接答「没有」。
+// 改法是把「找资料 / 出处 / 原文先 recall」与「查资料用 recall」写进描述，删掉
+// 「语义改写召不回」这类劝退措辞；净额只 +5 B，两项预算都没动（余量 35 B / 13 B）。
+// **第一百三十五轮：预算往下调**（实测 15,965 → **15,391** / 5,487 不变）。
+// 上下文瘦身把三处与 office_help('search') 重复的通道细节从常驻描述里删掉
+// （通道顺序、安全抓取的细节、示例站点名），并把两个 `sites` 参数压到同一条
+// 最短口径：office_web_search −87、office_web_fetch −125、office_search_run
+// −283、office_search_dispatch −79。office_memory 一个字节没加，
+// 所以总阈值从 16,000 收到 15,600（余量 209 B），单项维持 5,500。
+const TOOL_SURFACE_BUDGET_BYTES = 12400;
 const OFFICE_MEMORY_BUDGET_BYTES = 5500;
 
-await check('工具面字节：八个工具的常驻字节在预算内，且 office_memory 是单项最大的一块', () => {
+await check('工具面字节：四个工具的常驻字节在预算内，且 office_memory 是单项最大的一块', () => {
     const tools = buildTools(resolveConfig({}));
-    assert.ok(tools.length >= 8, `工具面至少要含八个工具，实际 ${tools.length}`);
+    assert.ok(tools.length >= 4, `工具面至少要含四个工具，实际 ${tools.length}`);
     const measured = tools.map((tool) => ({
         name: tool.name,
         bytes: bytes(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters })),
@@ -442,29 +454,35 @@ await check('工具面字节：省字节不能省掉 office_memory 的动作名�
     }
 });
 
-await check('工具面字节：两条检索路径的分工与 PDF 语义不能被瘦身掉（第三十轮）', () => {
+await check('工具面：office_memory 描述主动提示先查知识库（第一百二十四轮）', () => {
+    const tool = buildTools(resolveConfig({})).find((item) => item.name === 'office_memory');
+    assert.ok(tool !== undefined, 'office_memory 必须注册');
+    // 用户反馈：模型只会查记忆层，问资料/原文时直接答「没有」。触发条件要写进
+    // 常驻工具面，不能只写在 office_help 全文层（模型不一定会去查）。
+    for (const needle of ['找资料', '查资料用 recall', 'kb-search', '自动下探 kb']) {
+        assert.ok(tool.description.includes(needle), 'office_memory 描述缺主动检索触发条件「' + needle + '」');
+    }
+    assert.ok(tool.description.includes('kb-read'), '引用原文的入口 kb-read 不能丢');
+});
+
+await check('工具面字节：检索三合一的分工与 PDF 语义不能被瘦身掉（第一百三十六轮）', () => {
     const tools = buildTools(resolveConfig({}));
-    const search = tools.find((item) => item.name === 'office_search_run');
-    assert.ok(search !== undefined, 'office_search_run 必须在工具面里');
+    const search = tools.find((item) => item.name === 'office_search_dispatch');
+    assert.ok(search !== undefined, 'office_search_dispatch 必须在工具面里');
     const text = `${search.description}\n${JSON.stringify(search.parameters)}`;
     // 没有宿主 tool-web 之后，「快查走哪两个工具」是路由语义：
     // 省掉它，模型会在抓取工具与落盘直查之间反复试探。
-    for (const needle of ['office_web_search', 'office_web_fetch', '落盘']) {
-        assert.ok(text.includes(needle), `office_search_run 描述缺路由事实「${needle}」`);
+    for (const needle of ['web_search', 'web_fetch', '落盘']) {
+        assert.ok(text.includes(needle), `office_search_dispatch 描述缺路由事实「${needle}」`);
     }
     // PDF 来源的正文来自 office.pdf 而不是网页预处理：写错了会让模型按 HTML 去理解摘录。
     assert.ok(text.includes('PDF') && text.includes('office.pdf'), 'PDF 来源的抽取路径要写清');
     for (const needle of ['provider', 'preprocess']) {
         assert.ok(text.includes(needle), `按次点名通道 / 改预处理强度的入口不能省：「${needle}」`);
     }
-    // 两个抓取工具自己的路由语义：免 Key 抓取、不落盘、PDF 的去处。
-    for (const name of ['office_web_search', 'office_web_fetch']) {
-        const tool = tools.find((item) => item.name === name);
-        assert.ok(tool !== undefined, `抓取工具 ${name} 必须在工具面里`);
-        const body = `${tool.description}\n${JSON.stringify(tool.parameters)}`;
-        for (const needle of ['免 Key', 'office_search_run']) {
-            assert.ok(body.includes(needle), `${name} 描述缺路由事实「${needle}」`);
-        }
+    // 三种用法各自的关键参数：少了任何一组，模型就写不出对应调用。
+    for (const needle of ['topic', 'paths', 'queries']) {
+        assert.ok(text.includes(needle), `三合一参数面缺「${needle}」`);
     }
 });
 

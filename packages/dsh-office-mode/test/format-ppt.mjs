@@ -567,6 +567,24 @@ assert(report.outline[7].startsWith('P8 image：'), `outline[7] 格式：${repor
 assert(report.outline[2].includes('5 条'), `outline[2] 应含要点条数：${report.outline[2]}`);
 assert(report.outline[3].includes('双栏'), `outline[3] 应标出双栏：${report.outline[3]}`);
 equal(report.warnings.length, 0, `主样例不应有排版警告：${report.warnings.join(' / ')}`);
+
+// read() 必须把逐页语言体检结果带回回执（自动体检接入口）
+{
+    const languageDeck = create({ title: '语言体检样例', theme: 'tech', path: 'demo/language-check.pptx', size: '16:9' }, env);
+    languageDeck.bullets({
+        title: '一句话记住这条链',
+        items: [
+            { text: '从需求到交付只有三步', level: 1 },
+            { text: '每一步都有可核对的产物', level: 2 },
+        ],
+    });
+    languageDeck.save();
+    const languageReport = read('demo/language-check.pptx', env);
+    equal(languageReport.language === null, false, 'read() 应返回 language 体检结果');
+    assert(languageReport.language.issues.some((issue) => issue.code === 'L1'),
+        `应报出口号型标题 L1：${JSON.stringify(languageReport.language)}`);
+    assert(languageReport.warnings.length > 0, '命中语言问题时 warnings 应带提醒');
+}
 assert(env.writes.some((write) => write.path === 'demo/2026-产品规划.pptx'), '落盘应走 env.writeFile');
 
 const back = read(report.path, env);
@@ -2082,8 +2100,8 @@ assert(hpReport.outline[7].includes('6 个图标'), `outline[7]：${hpReport.out
         // steps 太窄 / 方向非法
         '9 步横向排布每步只有 2.8cm 宽',
         'direction「diagonal」不认识',
-        // compare 要点放不下
-        'compare 左栏 14 条要点放不下',
+        // compare 要点放不下（统一字号之后按角色报，不再按左右栏各报一条）
+        '对比栏要点：按全篇统一',
         // kpi 数字过长 / 列数非法
         'kpi 第 1 个数字',
         '只支持 1 / 2 / 3 / 4 列，已按 1 列排版（收到 9）',
@@ -2982,6 +3000,87 @@ assert(hpReport.outline[7].includes('6 个图标'), `outline[7]：${hpReport.out
         `6 条、约 120 字的页不该报密度：${normalDensity.join(' / ')}`);
 }
 
+// ── 12. 字号统一 / 标题骨架 / bento / auto 列 ─────────────────────────────
+{
+    const env2 = createEnv({ root: TMP, themeResolver: resolveTheme });
+    const xmlOf = (parts, page) => new TextDecoder("utf-8").decode(parts.get("ppt/slides/slide" + page + ".xml") ?? new Uint8Array());
+    const spBlock = (xml, name) => {
+        const at = xml.indexOf('name="' + name + '"');
+        if (at < 0) return "";
+        const start = xml.lastIndexOf("<p:sp>", at);
+        const end = xml.indexOf("</p:sp>", at);
+        return end < 0 ? "" : xml.slice(start, end + 7);
+    };
+    const szOf = (xml, name) => Number(/sz="(\d+)"/.exec(spBlock(xml, name))?.[1] ?? 0);
+
+    // ① 同一角色全篇一个字号：长短两页的标题/卡片标题/正文必须相等，且都真的写进了 a:rPr
+    const uni = create({ title: "统一字号", theme: "tech", path: "uniform.pptx", size: "16:9" }, env2);
+    uni.cards({ title: "短页", items: [{ title: "A", body: "短" }, { title: "B", body: "短" }] });
+    uni.cards({
+        title: "长页",
+        items: [
+            { title: "这是一个明显更长的卡片标题，用来逼出更小字号", body: "正文" },
+            { title: "另一个同样长的卡片标题，看看会不会降档", body: "正文" },
+        ],
+    });
+    const uniParts = unzip(uni.render());
+    const u1 = xmlOf(uniParts, 1);
+    const u2 = xmlOf(uniParts, 2);
+    equal(szOf(u1, "Title"), szOf(u2, "Title"), "同角色标题全篇一个字号");
+    equal(szOf(u1, "Card 1 Title"), szOf(u2, "Card 1 Title"), "卡片标题全篇一个字号");
+    equal(szOf(u1, "Card 1 Body"), szOf(u2, "Card 1 Body"), "卡片正文全篇一个字号");
+    assert(szOf(u1, "Card 1 Title") > 0 && szOf(u2, "Card 1 Title") > 0, "统一字号应真的写进 a:rPr");
+
+    // ② 标题骨架：plain 只剩细线、inverse 反白、accent + titleAlign 居中
+    const chrome = create({ title: "标题骨架", theme: "tech", path: "chrome.pptx", size: "16:9" }, env2);
+    chrome.cards({ title: "素线", chrome: "plain", items: [{ title: "a" }] });
+    chrome.cards({ title: "反白", chrome: "inverse", items: [{ title: "a" }] });
+    chrome.cards({ title: "居中", chrome: "accent", titleAlign: "ctr", items: [{ title: "a" }] });
+    const chParts = unzip(chrome.render());
+    const plainXml = xmlOf(chParts, 1);
+    const inverseXml = xmlOf(chParts, 2);
+    const centerXml = xmlOf(chParts, 3);
+    assert(!plainXml.includes('name="Title Band"'), "plain 不应再画标题色带");
+    assert(plainXml.includes('name="Title Band Rule"'), "plain 仍应保留标题带下缘细线");
+    assert(inverseXml.includes('name="Title Band"'), "inverse 应有标题色带");
+    const colorOf = (xml, name) => /<a:srgbClr val="([0-9A-Fa-f]{6})"/.exec(spBlock(xml, name))?.[1];
+    equal(colorOf(inverseXml, "Title"), "F8FAFC", "inverse 标题应取 tech 主题的 onPrimary 反白");
+    equal(xOf(centerXml, "Title").x, 0, "titleAlign:ctr 时标题框应横贯整页（x=0）");
+    assert((xOf(centerXml, "Title Accent")?.x ?? 0) > 0, "居中时强调线应跟着居中");
+    equal(szOf(plainXml, "Title"), szOf(inverseXml, "Title"), "换了标题骨架，字号仍应全篇一致");
+
+    // ③ bento：首卡默认 2×2，卡数照旧
+    const ben = create({ title: "Bento", theme: "plain", path: "bento.pptx", size: "16:9" }, env2);
+    ben.cards({
+        title: "Bento",
+        variant: "bento",
+        items: [{ title: "大卡", body: "占两列两行" }, { title: "小 1" }, { title: "小 2" }, { title: "小 3" }, { title: "小 4" }],
+    });
+    const benBytes = ben.render();
+    ben.save();
+    const benXml = xmlOf(unzip(benBytes), 1);
+    const firstCard = xOf(benXml, "Card 1");
+    const secondCard = xOf(benXml, "Card 2");
+    assert((firstCard?.w ?? 0) > (secondCard?.w ?? 0) * 1.5, "bento 首卡应跨两列");
+    assert((firstCard?.h ?? 0) > (secondCard?.h ?? 0) * 1.5, "bento 首卡应跨两行");
+    const benBack = read("bento.pptx", env2);
+    equal(benBack.pages[0].helperCount, 5, "bento 读回的卡片数");
+
+    // ④ columns:auto：三张自动排成一行，且不报「列数非法」
+    const autoDeck = create({ title: "自动列", theme: "plain", path: "auto-columns.pptx", size: "16:9" }, env2);
+    autoDeck.cards({
+        title: "自动列",
+        columns: "auto",
+        items: [{ title: "1", body: "x" }, { title: "2", body: "x" }, { title: "3", body: "x" }],
+    });
+    const autoBytes = autoDeck.render();
+    const autoReport = autoDeck.save();
+    const autoXml = xmlOf(unzip(autoBytes), 1);
+    equal(xOf(autoXml, "Card 1").y, xOf(autoXml, "Card 2").y, "auto 三张应排成一行（1/2 同 y）");
+    equal(xOf(autoXml, "Card 1").y, xOf(autoXml, "Card 3").y, "auto 三张应排成一行（1/3 同 y）");
+    assert(!autoReport.warnings.some((line) => line.includes("列数")), "columns:auto 不应报列数非法");
+    equal(autoReport.stats.layouts.cards, 1, "auto 列样例仍是一页 cards");
+}
 // ── 11. 结果 ─────────────────────────────────────────────────────────────
 
 if (failures.length > 0) {

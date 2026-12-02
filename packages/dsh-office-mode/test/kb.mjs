@@ -25,12 +25,15 @@ import assert from 'node:assert/strict';
 
 import { resolveConfig } from '../src/config.js';
 import {
+    KB_HEAD_ADAPTIVE,
     KB_MAX_DOC_BYTES,
     KB_READ_CHARS,
+    KB_ROUTE_WEIGHTS,
     chunkHeaderOf,
     chunkIdOf,
     chunkOverlapFor,
     docIdOf,
+    kbRankChunks,
     overlapChunks,
     splitDocument,
 } from '../src/kb.js';
@@ -366,6 +369,49 @@ await check('OCR 正文入库：早先存成 <stem>.ocr.md 的旧笔记一并收
     const stones = await memory.allTombstones();
     assert.ok(stones.some((stone) => stone.id === docIdOf(legacyRel)), '旧笔记要留墓碑，别让旧边指回来');
     assert.equal((await memory.danglingRefs()).length, 0);
+});
+
+// 第一百一十六轮：扫描件不该逼用户先识别一次、再入库一次 —— 一次确认就够了。
+await check('上传：没有文本层的 PDF 确认后自动识别，只写一条文档（第一百一十六轮）', async () => {
+    const { memory } = await freshRoot();
+    const calls = [];
+    const phases = [];
+    const saved = await memory.kbUpload({
+        name: '扫描件.pdf', folder: '资料', data: Buffer.from('%PDF-1.4\n%%EOF\n'), ocr: 'auto',
+        ocrRunner: async ({ path, name }) => {
+            calls.push({ path, name });
+            return { text: '# 第一页\n\n营收同比增长 12%。\n\n# 第二页\n\n成本持平。', pageCount: 2, truncatedPages: [] };
+        },
+        onProgress: (event) => phases.push(event.phase),
+    });
+    assert.equal(calls.length, 1, '确认入库时要真识别一次');
+    assert.match(calls[0].path, /\.pdf$/, '识别的是落下来的那份文件');
+    assert.equal(saved.ocr, true, '回执要标出正文来自识别');
+    const listed = await memory.kbList();
+    assert.equal(listed.total, 1, '一份文件只有一条文档');
+    const read = await memory.kbRead({ path: 'uploads/资料/扫描件.pdf' });
+    const text = read.chunks.map((chunk) => chunk.text).join('\n');
+    assert.ok(text.includes('营收同比增长') && text.includes('成本持平'), '识别结果要逐字入库');
+    assert.ok(phases.includes('ocr'), '进度要报识别阶段');
+});
+
+await check('上传：预估阶段只回答「要识别」，绝不先调用 OCR（第一百一十六轮）', async () => {
+    // 模型通道要「开着」，否则走的是「AI 未启用」那条 dryRun，测不到扫描件分支；
+    // 但预估分支在调用模型之前就返回，所以这个不可达地址并不会真的发请求。
+    const { memory } = await freshRoot({
+        llm: { mode: 'openai', baseURL: 'http://127.0.0.1:1/v1', model: 'no-such-model', apiKey: 'test', chunking: true, summary: true, timeoutMs: 1000 },
+    });
+    let called = 0;
+    const estimate = await memory.kbUpload({
+        name: '扫描件-预估.pdf', data: Buffer.from('%PDF-1.4\n%%EOF\n'), ocr: 'auto',
+        ai: true, aiModel: 'deepseek-chat', aiEstimate: true,
+        ocrRunner: async () => { called += 1; return { text: '不该被调用的正文' }; },
+    });
+    assert.equal(called, 0, '预估不能替用户花识别费');
+    assert.equal(estimate.dryRun, true);
+    assert.equal(estimate.ocrNeeded, true);
+    assert.match(estimate.note, /自动识别/);
+    assert.equal((await memory.kbList()).total, 0, '预估不写库');
 });
 
 await check('OCR 正文入库：空正文与超限正文都要明确拒绝，不写 manifest', async () => {
@@ -839,6 +885,26 @@ await check('检索：中文 bigram 召得回词序颠倒；词表零重叠时�
     assert.equal(absent.matched, 0, '词表零重叠必须弃答');
     assert.equal(absent.hits.length, 0);
     assert.ok(renderKb(absent).includes('弃答'), renderKb(absent));
+});
+
+await check('排序：查询词在块头里越齐块头越重（自适应），但块头再齐也压不过正文整路命中', () => {
+    // 第四十五轮 45-2 的方向契约是「正文为主、块头为辅」；第一百三十八轮把块头改成
+    // 0.25 + 0.35×覆盖度：查询词全在块头里的块，块头这一路拿满 0.60，仍低于正文的 0.75。
+    const only = (id, text, head) => ({ id, text, head });
+    const query = '词法 检索 预算';
+    const rows = kbRankChunks([
+        only('kb:b', '同一段正文 词法 检索 预算', '无关块头甲'),
+        only('kb:a', '同一段正文 词法 检索 预算', '词法 检索 预算'),
+    ], query);
+    assert.equal(rows[0].chunk.id, 'kb:a', '块头齐的那块要排前');
+    assert.ok(rows[0].scoreHead > rows[1].scoreHead, '覆盖度要真的加在块头分上');
+    const mixed = kbRankChunks([
+        only('kb:text', '词法 检索 预算 都写在正文里', '无关块头乙'),
+        only('kb:head', '别的正文', '词法 检索 预算'),
+    ], query);
+    assert.equal(mixed[0].chunk.id, 'kb:text', '正文命中仍压过块头命中');
+    assert.ok(mixed[0].score > mixed[1].score,
+        `正文权重 ${KB_ROUTE_WEIGHTS.text} 必须高于块头上限 ${KB_ROUTE_WEIGHTS.head} + ${KB_HEAD_ADAPTIVE}`);
 });
 
 await check('检索：来源档与路径可当筛选，拼错的档位当场报错', async () => {
@@ -1792,6 +1858,121 @@ await check('混合检索：SQLite + 本地向量也能给出引擎标记（第�
     const summary = await memory.kbSummarize({ title: '摘要命中', text: '语义向量与咖啡萃取。', chunkIds: [read.chunks[0].id] });
     const hybridSummary = await memory.kbSearch({ query: '语义向量' });
     assert.ok(hybridSummary.hits.some((item) => item.docId === 'summary:' + summary.id), '混合检索也要命中摘要块');
+});
+
+await check('两块相似度：词法与向量都给分，缺向量时如实说缺（第一百一十三轮）', async () => {
+    const { root, memory } = await freshRoot({ embedding: { mode: 'local' } });
+    const left = '复盘要能复跑，指标要能对齐。'.repeat(60);
+    const right = '咖啡萃取要看水温、粉水比与研磨度。'.repeat(40);
+    const rel = await writeDoc(root, 'compare.md', '# 复盘\n\n' + left + '\n\n# 冲煮\n\n' + right);
+    const doc = await memory.kbIngest({ path: rel });
+    // 向量不是入库时算的：检索这一轮会把缺的补齐（与真实使用顺序一致）。
+    const search = await memory.kbSearch({ query: '复盘 复跑' });
+    assert.equal(search.engine, 'sqlite-hybrid');
+    const read = await memory.kbRead({ id: doc.docId });
+    assert.ok(read.chunks.length >= 2, '这份文档要至少切出两块');
+    assert.equal(read.chunks[0].embedded, true, '补过向量的块要标 embedded:true');
+    const compare = await memory.kbCompare({ a: read.chunks[0].id, b: read.chunks[1].id });
+    assert.equal(compare.action, 'kb-compare');
+    assert.ok(compare.lexical.score >= 0 && compare.lexical.score <= 1, '词法分要在 0..1');
+    assert.ok(compare.lexical.union >= compare.lexical.shared);
+    assert.equal(compare.vector.available, true);
+    assert.equal(compare.vector.dim, 256, '本地哈希向量是 256 维');
+    assert.ok(compare.vector.score >= -1 && compare.vector.score <= 1);
+    await assert.rejects(memory.kbCompare({ a: read.chunks[0].id, b: read.chunks[0].id }), /不能和自己比/);
+});
+
+await check('两块相似度：没有向量时给原因，不拿 0 分冒充相似（第一百一十三轮）', async () => {
+    const { root, memory } = await freshRoot({ embedding: { mode: 'off' } });
+    const body = '复盘要能复跑，指标要能对齐。'.repeat(60);
+    const rel = await writeDoc(root, 'no-vector.md', '# 甲\n\n' + body + '\n\n# 乙\n\n' + body);
+    const doc = await memory.kbIngest({ path: rel });
+    const read = await memory.kbRead({ id: doc.docId });
+    assert.ok(read.chunks.length >= 2);
+    const compare = await memory.kbCompare({ a: read.chunks[0].id, b: read.chunks[1].id });
+    // 关闭向量时词法仍然照算（哪怕两块内容有重叠），向量这一路必须诚实地说「没有」。
+    assert.ok(compare.lexical.score >= 0 && compare.lexical.score <= 1);
+    assert.equal(compare.vector.available, false);
+    assert.equal(compare.vector.reason, 'missing');
+});
+
+await check('向量通道这一轮不可用：退回 SQLite 词法结果，而不是去读块文件', async () => {
+    const { root, memory } = await freshRoot({
+        embedding: {
+            mode: 'remote',
+            baseURL: 'http://127.0.0.1:1/v1',
+            model: 'no-such-model',
+            apiKey: 'test',
+            timeoutMs: 1000,
+        },
+    });
+    const rel = await writeDoc(root, 'lexical-fallback.md', '# 复盘\n\n复盘要能复跑，指标要能对齐。');
+    const doc = await memory.kbIngest({ path: rel });
+    const result = await memory.kbSearch({ query: '复盘 复跑' });
+    // 远端端点连不上（127.0.0.1:1 必然拒连）：词法命中的管道已经在 SQLite 里算好，
+    // 直接按纯词法返回；退回「按 manifest 顺序读块文件」既慢又只能读前 2000 块。
+    assert.equal(result.engine, 'sqlite-lexical');
+    assert.equal(result.embedding.degraded, true);
+    assert.match(result.embedding.error, /embedding 失败/);
+    assert.ok(result.hits.length >= 1, '词法命中的块仍要返回');
+    assert.ok(result.hits.some((item) => item.docId === doc.docId), '命中的就是刚入库的那份文档');
+});
+
+await check('入库即向量：入库时就把块补上向量，块清单直接是「有向量」（第一百一十九轮）', async () => {
+    const { root, memory } = await freshRoot({ embedding: { mode: 'local' } });
+    const rel = await writeDoc(root, 'embed-on-ingest.md', '# 入库向量\n\n复盘要能复跑，指标要能对齐。\n\n# 第二段\n\n咖啡萃取要看水温与粉水比。');
+    const doc = await memory.kbIngest({ path: rel });
+    assert.ok(doc.chunks >= 2);
+    assert.equal(doc.embedding.embedded, doc.chunks, '每一块都要在入库时补上向量');
+    assert.equal(doc.embedding.pending, 0);
+    assert.equal(doc.embedding.route, 'local-hash');
+    const read = await memory.kbRead({ id: doc.docId });
+    assert.ok(read.chunks.every((chunk) => chunk.embedded === true), '块清单不能再是「无向量」');
+    // 已经齐了再点「补向量」应当什么都不做，也不假装补了几块。
+    const again = await memory.kbEmbed({ path: rel });
+    assert.equal(again.ok, true);
+    assert.equal(again.embedded, 0);
+    assert.equal(again.pending, 0);
+    const stats = await memory.kbEmbeddingStats();
+    assert.equal(stats.pending, 0);
+    assert.ok(stats.embedded >= read.chunks.length);
+});
+
+await check('向量通道关掉：入库不生成向量，回执与「补向量」都如实说原因（第一百一十九轮）', async () => {
+    const { root, memory } = await freshRoot({ embedding: { mode: 'off' } });
+    const rel = await writeDoc(root, 'no-embed.md', '# 词法\n\n关着向量时只走词法。\n\n# 第二段\n\n咖啡萃取要看水温。');
+    const doc = await memory.kbIngest({ path: rel });
+    assert.equal(doc.embedding.embedded, 0);
+    assert.equal(doc.embedding.pending, doc.chunks);
+    assert.match(doc.embedding.error, /关掉/);
+    const read = await memory.kbRead({ id: doc.docId });
+    assert.ok(read.chunks.every((chunk) => chunk.embedded === false));
+    const backfill = await memory.kbEmbed({});
+    assert.equal(backfill.ok, false);
+    assert.equal(backfill.embedded, 0);
+    assert.equal(backfill.pending, doc.chunks);
+    assert.match(backfill.error, /关掉/);
+    const stats = await memory.kbEmbeddingStats();
+    assert.equal(stats.pending, doc.chunks);
+    assert.equal(stats.embedded, 0);
+});
+
+await check('补向量：关着通道时入库的历史块，打开通道后能一批批补齐（第一百一十九轮）', async () => {
+    const { root, memory, memoryConfig } = await freshRoot({ embedding: { mode: 'off' } });
+    const rel = await writeDoc(root, 'backfill.md', '# 历史块\n\n先关着入库，之后打开再补。\n\n# 第二段\n\n咖啡萃取要看水温与研磨度。');
+    const doc = await memory.kbIngest({ path: rel });
+    assert.equal(doc.embedding.pending, doc.chunks);
+    // 同一个库、同一个工作区，换一份「向量已打开」的配置重开：模拟用户改完设置。
+    const reopened = createMemory({ root, memory: { ...memoryConfig, embedding: { mode: 'local' } } });
+    const first = await reopened.kbEmbed({ path: rel, limit: 1 });
+    assert.equal(first.ok, true);
+    assert.equal(first.embedded, 1);
+    assert.equal(first.pending, doc.chunks - 1);
+    const rest = await reopened.kbEmbed({ path: rel, limit: 10 });
+    assert.equal(rest.ok, true);
+    assert.equal(rest.pending, 0);
+    const read = await reopened.kbRead({ id: doc.docId });
+    assert.ok(read.chunks.every((chunk) => chunk.embedded === true), '补齐之后每一块都要有向量');
 });
 
 await check('摘要块参与检索：kb-search 命中摘要，kb-read / kb-doc 能读摘要（第八十五轮）', async () => {

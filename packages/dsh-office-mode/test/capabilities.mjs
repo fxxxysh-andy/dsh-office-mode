@@ -77,7 +77,7 @@ await check('插件注册了 {{office_capabilities}} 变量，求值出来的地
     // 只有 `ctx.get('subagents')` 返回个对象是不够的（复核 F1）。
     const { ctx, variables, tools } = fakeCtx({ subagents: { start: () => {} } });
     apply(ctx, {});
-    assert.ok(tools.length >= 8, `工具面至少要注册八个工具，实际 ${tools.length}`);
+    assert.ok(tools.length >= 4, `工具面至少要注册四个工具，实际 ${tools.length}`);
     const registered = variables.find((item) => item.name === CAPABILITY_VARIABLE);
     assert.ok(registered, `插件必须注册变量 ${CAPABILITY_VARIABLE}（persona 是 complete 段，section 进不来）`);
     assert.equal(variables.length, 2, '本插件注册两个变量：能力地图 + 开场记忆（多了就是又一处常驻成本）');
@@ -103,7 +103,7 @@ await check('没有 systemPrompt 服务时不报错，只是不注册变量', as
     const { ctx, variables, tools } = fakeCtx({ withPrompt: false });
     apply(ctx, {});
     assert.equal(variables.length, 0);
-    assert.ok(tools.length >= 8, '其余功能照常');
+    assert.ok(tools.length >= 4, '其余功能照常');
 });
 
 await check('设置改动重建后变量不重复注册（disposer 真的把旧的拆掉了）', async () => {

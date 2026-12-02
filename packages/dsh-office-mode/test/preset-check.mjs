@@ -48,7 +48,11 @@ import { WEB_FAILURE_KINDS } from '../src/web.js';
  * 换成最坏情况的能力地图）也在这个预算内 —— 只看 preset 文件里的字节会漏掉注入文本，
  * 而注入文本同样进每一次请求。
  */
-const PERSONA_BUDGET_BYTES = 16300;
+// 第一百三十五轮：上下文瘦身。persona 从 14,543 B 压到 13,560 B（去掉了与
+// office_help 重复的通道细节、参数枚举与重复的纪律句），渲染后的真实上界从
+// 15,930 B 降到 15,121 B（能力地图 461 B + 开场记忆 1,100 B），于是预算从 16,300
+// 收到 15,400 —— 按「最坏渲染 + 约 280 B 余量」钉，不是按文件字节钉。
+const PERSONA_BUDGET_BYTES = 15400;
 
 /**
  * persona 的分节清单（每一节都要能回答「删掉它会重现哪个失败模式」）。
@@ -393,6 +397,15 @@ if (existsSync(compositionPath)) {
                         personaPrefix.includes('office_memory') && personaPrefix.includes('记忆'),
                         '三层记忆的能力在插件里，用法要写进 persona',
                     );
+                    // 只写「有记忆」不够：用户反馈模型问资料/原文时只翻记忆层，直接答
+                    // 「没有」。persona 要写明「先 recall，不够再下探 kb；已知来源直接
+                    // kb-search」，否则知识库等于没接进会话。
+                    record(
+                        'persona 里写了主动查知识库（recall / kb-search）',
+                        personaPrefix.includes('recall') && personaPrefix.includes('kb-search')
+                            && personaPrefix.includes('资料'),
+                        '知识库的能力在插件里，触发条件（找资料/出处/原文）要写进 persona',
+                    );
                     // Python 通道是办公模式里唯一的编程出口（命令行是关掉的）：
                     // persona 不写它，模型就会继续拿手工办法画图，或者干脆说做不到。
                     record(
@@ -411,23 +424,23 @@ if (existsSync(compositionPath)) {
                     // persona 必须写清两个抓取工具的适用场合（查一个事实点 / 打开一个页面）
                     // 与「渠道覆盖与落盘」的三步走，否则模型会在两套路子之间反复试探。
                     record(
-                        'persona 里写了内置检索（渠道覆盖与落盘）',
-                        personaPrefix.includes('office_search_run') && personaPrefix.includes('内置检索'),
-                        '要写清 office_search_run 与派工的内置回退',
+                        'persona 里写了检索入口（三种用法）',
+                        personaPrefix.includes('office_search_dispatch') && personaPrefix.includes('内置检索')
+                            && personaPrefix.includes('queries') && personaPrefix.includes('paths'),
+                        '要写清 office_search_dispatch 的 queries / topic / paths 三种用法与派工的内置回退',
                     );
                     record(
-                        'persona 里写了两个抓取工具（office_web_search / office_web_fetch）',
-                        personaPrefix.includes('office_web_search') && personaPrefix.includes('office_web_fetch'),
-                        'preset 不声明 tool-web：persona 要说清这两个插件工具的适用场合',
+                        'persona 里写了快查走宿主的两个联网工具',
+                        personaPrefix.includes('web_search') && personaPrefix.includes('web_fetch'),
+                        '插件不再自带抓取工具：persona 要说清 web_search / web_fetch 是快查入口',
                     );
-                    // 宿主的 tool-web 行必须**不在** preset 的 plugins 列表里（第三十轮收掉）：
-                    // 声明了它，宿主的 web_search / web_fetch 就会回到办公会话 —— 那正是
-                    // 用户点名不要的「走宿主的路」。
+                    // 第一百三十六轮起反过来：插件不再自带抓取工具，宿主的 tool-web 必须声明，
+                    // 否则 main 与检索子代理都没有 web_search / web_fetch 可用。
                     const toolWeb = rows.find((row) => row?.id === 'tool-web');
                     record(
-                        'preset 不声明宿主的 tool-web（检索只走插件的抓取通道）',
-                        toolWeb === undefined,
-                        'plugins 列表里不该再有 - id: tool-web / name: @deepseek-ai/dsh-tool-web',
+                        'preset 声明宿主的 tool-web（快查与子代理抓取都靠它）',
+                        toolWeb !== undefined && toolWeb.disabled !== true,
+                        'plugins 列表里要有 - id: tool-web / name: @deepseek-ai/dsh-tool-web 且不 disabled',
                     );
                     // 通道真不可用时必须照实说，不能假装查过 —— 这是检索这件事的诚实底线。
                     record(
@@ -436,7 +449,7 @@ if (existsSync(compositionPath)) {
                         '两条通道都不可用时要说明缺哪个 Key、在哪配，不要编造来源',
                     );
                     // 跨渠道矛盾的处理纪律原先只写在 office_search_brief 输出的提纲里
-                    // （search-routes.js），直查（office_search_run）那条路上没有 —— 而直查
+                    // （search-routes.js），直查（queries 用法）那条路上没有 —— 而直查
                     // 的调用量更大（第十八轮 P1-12：纪律触达率与调用量正好相反）。
                     // 放进 persona 才与走哪条路无关。
                     record(

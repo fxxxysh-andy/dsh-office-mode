@@ -7,7 +7,7 @@
  *   2. 文体、节型别名与逐节字段都能落到 plan，markdown 可读；
  *   3. 自检的确定性信号与规划对表真的会报（套话、句长、重点节、平均用力、最长节给错）；
  *   4. 去 AI 味报告只报 A1/A2/M1 与文体偏离，不给分；safe 只删提示语；
- *   5. SDK 的 office.writing 五个入口真的挂上了。
+ *   5. SDK 的 office.writing 八个入口真的挂上了。
  *
  * 跑法：node test/writing.mjs（加 --keep 保留 .office/runtime/tmp/writing-test/）。
  * 本套件不联网，进 CI。
@@ -17,7 +17,8 @@ import { join, resolve } from 'node:path';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { writingPlan, writingAudit, writingDeai, writingSignals, renderWritingPlan } from '../src/writing.js';
+import { writingPlan, writingAudit, writingDeai, writingLint, writingSignals, renderWritingPlan } from '../src/writing.js';
+import { createWritingFeedback, diffWriting } from '../src/writing-feedback.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..', '..', '..');
@@ -294,7 +295,96 @@ function repeat(sentence, times) {
     check(threw, 'deai 空正文会抛错');
 }
 
-// ── 5. SDK 挂载面 ───────────────────────────────────────────────────────────
+// ── 5. 语言体检：结构信号与 topN ────────────────────────────────────────────
+
+{
+    const text = [
+        '## 背景',
+        '首先，行业在变化。',
+        '',
+        '## 现状',
+        '其次，竞争在加剧。',
+        '',
+        '## 问题',
+        '最后，用户不买账。',
+        '',
+        '## 原因',
+        '成本太高。',
+        '',
+        '## 做法',
+        '先降本。',
+        '',
+        '## 结果',
+        '未来可期，希望大家携手共进，共同开启新的篇章。',
+    ].join('\n');
+    const report = writingLint(text, { max: 6 });
+    const codes = report.issues.map((issue) => issue.code);
+    checkEqual(report.ok, true, 'lint 返回 ok');
+    checkIncludes(codes, 'S1', 'lint 报小节碎片化');
+    checkIncludes(codes, 'S3', 'lint 报连接词骨架');
+    checkIncludes(codes, 'S6', 'lint 报空泛收尾');
+    check(report.issues.length <= 6, 'lint 遵守 max', String(report.issues.length));
+    check(report.issues.every((issue) => issue.suggestion && issue.severity), 'lint 每条都带严重度与改法');
+    checkIncludes(report.note, '不改文件', 'lint 说明只报不改');
+}
+
+{
+    const clean = '2024 年华东区营收 1,200 万元，同比增长 23%。增长主要来自复购：老客户贡献 68%，比上一年多 9 个百分点。下一步把苏州的 3 家门店复制到杭州，预算 180 万元。';
+    const report = writingLint(clean, { max: 6 });
+    const codes = report.issues.map((issue) => issue.code);
+    check(!codes.includes('S1') && !codes.includes('S6'), 'lint 不误报具体段落的小节与收尾', codes.join(','));
+}
+
+{
+    let threw = false;
+    try {
+        writingLint('   ');
+    } catch (error) {
+        threw = /没有正文|正文可查/.test(String(error.message));
+    }
+    check(threw, 'lint 空正文会抛错');
+}
+
+// ── 6. 编辑反馈：diff 与本地偏好 ─────────────────────────────────────────────
+
+{
+    const before = '首先，行业正在变化。\n\n其次，未来可期。';
+    const after = '行业正在变化。\n\n2024 年营收增长 23%。';
+    const diff = diffWriting(before, after);
+    check(diff.changes > 0, 'diff 找出变化', String(diff.changes));
+    check(diff.deletions.some((item) => item.kind === 'filler'), 'diff 把「首先」归为填充词');
+    check(diff.replacements.length > 0, 'diff 把整段改写配成替换');
+}
+
+{
+    const root = join(TMP, 'feedback-root');
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root, { recursive: true });
+    const feedback = createWritingFeedback({ root });
+    const first = feedback.compare('note.md', '首先，行业正在变化。\n\n其次，未来可期。');
+    checkEqual(first.code, 'baseline-created', '第一次只记 baseline');
+    const learned = feedback.compare('note.md', '行业正在变化。\n\n2024 年营收增长 23%。');
+    checkEqual(learned.code, 'learned', '第二次学到编辑');
+    checkEqual(learned.learned, true, 'learned 标记为 true');
+    check(learned.lessons.length > 0, 'learned 返回 lessons');
+    const profile = feedback.profile();
+    checkEqual(profile.docs, 1, 'profile 记了 1 份文档');
+    check(profile.avoidPhrases.some((item) => item.text.includes('首先')), 'profile 存下删掉的填充词');
+    check(profile.rewrites.some((item) => item.text.includes('23%')), 'profile 存下具体化改写');
+
+    feedback.remember('auto.md', '原始正文。');
+    const auto = feedback.learnOverwrite('auto.md', '用户改过的正文。', '模型的新正文。');
+    checkEqual(auto.code, 'learned', 'learnOverwrite 学到用户编辑');
+    checkEqual(feedback.readBaseline('auto.md'), '模型的新正文。', 'learnOverwrite 更新 baseline');
+
+    const cleared = feedback.profile({ clear: true });
+    checkEqual(cleared.cleared, true, 'profile clear 清空目录');
+    const again = feedback.compare('note.md', '新正文。');
+    checkEqual(again.code, 'baseline-created', '清空后重新从 baseline 开始');
+    rmSync(root, { recursive: true, force: true });
+}
+
+// ── 7. SDK 挂载面 ───────────────────────────────────────────────────────────
 
 {
     const { buildSdk } = await import('../src/sdk.js');
@@ -309,6 +399,9 @@ function repeat(sentence, times) {
     checkEqual(typeof sdk.office.writing?.audit, 'function', 'SDK 挂上 office.writing.audit');
     checkEqual(typeof sdk.office.writing?.deai, 'function', 'SDK 挂上 office.writing.deai');
     checkEqual(typeof sdk.office.writing?.signals, 'function', 'SDK 挂上 office.writing.signals');
+    checkEqual(typeof sdk.office.writing?.lint, 'function', 'SDK 挂上 office.writing.lint');
+    checkEqual(typeof sdk.office.writing?.learn, 'function', 'SDK 挂上 office.writing.learn');
+    checkEqual(typeof sdk.office.writing?.profile, 'function', 'SDK 挂上 office.writing.profile');
     checkEqual(typeof sdk.office.writing?.render, 'function', 'SDK 挂上 office.writing.render');
     const plan = sdk.office.writing.plan({ title: 'SDK', genre: 'explainer', targetChars: 600 });
     checkIncludes(plan.markdown, '写作规划：SDK', 'SDK plan 返回 markdown');
@@ -317,6 +410,15 @@ function repeat(sentence, times) {
     check(Array.isArray(report.warnings), 'SDK audit 返回 warnings');
     const deai = sdk.office.writing.deai('先说结论：测试。');
     checkEqual(deai.mode, 'report', 'SDK deai 返回 report');
+    const lint = sdk.office.writing.lint('首先，背景。\n\n其次，问题。\n\n最后，未来可期。');
+    check(Array.isArray(lint.issues), 'SDK lint 返回 issues');
+    env.writeFile('learn.md', '首先，行业正在变化。\n\n其次，未来可期。');
+    const learned = await sdk.office.writing.learn('learn.md');
+    checkEqual(learned.code, 'baseline-created', 'SDK learn 第一次记 baseline');
+    env.writeFile('learn.md', '行业正在变化。\n\n2024 年营收增长 23%。');
+    const second = await sdk.office.writing.learn('learn.md');
+    checkEqual(second.code, 'learned', 'SDK learn 第二次学到编辑');
+    checkEqual(sdk.office.writing.profile().docs >= 1, true, 'SDK profile 能读到文档');
     if (!KEEP) rmSync(TMP, { recursive: true, force: true });
 }
 

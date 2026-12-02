@@ -46,12 +46,12 @@ import { mkdir, mkdtemp, readFile, rename, readdir, rm, stat, writeFile } from '
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 
-import { createGallery, createPillowThumbnailer, galleryRootDir } from './gallery.js';
+import { createGallery, createGalleryThumbnailer, galleryRootDir } from './gallery.js';
 import { pdfSplit } from './pdf.js';
 import { extractKbSource, isExtractableKbPath, KB_EXTRACT_MAX_BYTES } from './kb-extract.js';
 import { openKbDb } from './kb-db.js';
 import { OCR_SUPPORTED_EXTENSIONS } from './ocr.js';
-import { canUseRemoteEmbedding, embedTexts, embeddingRouteOf } from './kb-embed.js';
+import { canUseRemoteEmbedding, cosineSimilarity, embedTexts, embeddingRouteOf } from './kb-embed.js';
 import { ensureLocalEmbedding, localEmbeddingStatus, LOCAL_EMBEDDING_MODEL, normalizeLocalEmbeddingConfig } from './kb-local-embed.js';
 import { canUseSelector, normalizeSelectorConfig, selectWithLlm } from './kb-selector.js';
 import {
@@ -2285,6 +2285,10 @@ export function resolveMemoryConfig(memory = {}) {
         scope: oneOf(raw.scope, MEMORY_SCOPES, 'workspace'),
         globalDir: asText(raw.globalDir),
         kbDir: asText(raw.kbDir),
+        // 图库目录（第一百二十六轮）：config.js 收口时保留了它，这里也必须保留。
+        // 少这一个字段，createMemory 里的图库会退回「知识库目录旁边的 gallery/」——
+        // 用户把图库设在 D:/图库 时，工具实际去搜 D:/gallery，命中自然为空。
+        galleryDir: asText(raw.galleryDir),
         embedding,
         selector,
         ann,
@@ -2416,7 +2420,7 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         cwd: base,
         roots: [base, kbPaths.dir, galleryDir],
         config: galleryConfig,
-        thumbnailer: createPillowThumbnailer(),
+        thumbnailer: createGalleryThumbnailer(),
     });
 
     /**
@@ -3297,6 +3301,20 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
     }
 
     /**
+     * 块是否有向量（第一百一十三轮）：一次 IN 查询批量回答，给块清单打标记。
+     *
+     * 索引打不开时返回 ok:false —— 「不知道」不能伪装成「没有」，面板据此不显示徽标，
+     * 而不是把「已 embedding」的块全画成灰的。
+     */
+    async function kbEmbeddedInfo(chunkIds) {
+        const ids = (Array.isArray(chunkIds) ? chunkIds : []).map((id) => asText(id)).filter((id) => id !== '');
+        if (ids.length === 0) return { ok: true, ids: new Set() };
+        const found = await withKbDb(async (handle) => handle.embeddedChunkIds({ ids }));
+        if (found === null) return { ok: false, ids: new Set() };
+        return { ok: true, ids: new Set(found) };
+    }
+
+    /**
      * 补缺的向量：只给没有 embedding 的块算，批量走配置里的 embedding 通道。
      *
      * `maxEmbed` 是**一次检索的补嵌入预算**（第一百零三轮）：本地推理比远端慢一个
@@ -3308,12 +3326,22 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         const strict = options.strict === true;
         const maxEmbed = Number.isFinite(options.maxEmbed) ? Math.max(0, Math.trunc(options.maxEmbed)) : Number.POSITIVE_INFINITY;
         const ids = [...new Set((Array.isArray(chunkIds) ? chunkIds : []).filter((id) => asText(id) !== ''))];
+        // 一次 IN 查询判定哪些块还没有向量：逐块 embeddingFor 是 N 次点查，
+        // 几千块时光这一项就能吃掉一次检索的一半时间。
         const missing = [];
-        for (const id of ids) {
-            if (handle.embeddingFor(id) === null) missing.push(id);
+        for (let at = 0; at < ids.length; at += 400) {
+            const batch = ids.slice(at, at + 400);
+            const marks = batch.map(() => '?').join(', ');
+            const have = new Set(handle.db.prepare('SELECT chunk_id AS id FROM embeddings WHERE chunk_id IN (' + marks + ')')
+                .all(...batch).map((row) => String(row.id)));
+            for (const id of batch) if (!have.has(id)) missing.push(id);
         }
-        const pending = Math.max(0, missing.length - maxEmbed);
         const todo = Number.isFinite(maxEmbed) ? missing.slice(0, maxEmbed) : missing;
+        // totalMissing 是「整个范围里还缺多少块」：入参已经按预算截断时，
+        // 不能拿 missing.length 推 pending（会永远报 0）。
+        const pending = Number.isFinite(options.totalMissing)
+            ? Math.max(0, Math.trunc(options.totalMissing) - todo.length)
+            : Math.max(0, missing.length - maxEmbed);
         if (todo.length === 0) {
             return { ok: true, embedded: 0, mode: embeddingConfig.mode, degraded: false, error: '', pending };
         }
@@ -3338,16 +3366,55 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
                 lastError = result.error;
                 break;
             }
-            handle.upsertEmbeddings({
-                items: batch.map((id, index) => ({
-                    chunkId: id,
-                    vector: result.vectors[index],
-                    model: result.model,
-                })),
-            });
+            // kb-db 的 upsertEmbeddings 收的是**数组**；以前这里包了一层 { items }，
+            // 被 kb-db 当成空数组静默丢掉 —— embeddings 表一直是空的，向量召回与 ANN
+            // 全部形同虚设，而且每次检索还会把同样的块重算一遍。
+            handle.upsertEmbeddings(batch.map((id, index) => ({
+                chunkId: id,
+                vector: result.vectors[index],
+                model: result.model,
+            })));
             embedded += batch.length;
         }
         return { ok: lastError === '', embedded, mode, degraded, error: lastError, pending };
+    }
+
+    /**
+     * 给一批块补向量（第一百一十九轮）：入库与「补向量」共用。
+     *
+     * 只补真正缺的（ensureKbEmbeddings 自己会再判一次），按 embeddingConfig.batchSize
+     * 分批，每批回调一次进度 —— 本机推理一批约几百毫秒到几秒，一次把几百块全塞进去
+     * 会让进度条长时间停在同一个数字上。
+     */
+    async function embedChunkIds(handle, chunkIds, channel, { maxEmbed = 4000, onBatch = null } = {}) {
+        const ids = [...new Set((Array.isArray(chunkIds) ? chunkIds : []).map((id) => asText(id)).filter((id) => id !== ''))];
+        if (ids.length === 0) return { ok: true, embedded: 0, mode: '', model: '', route: channel.route, error: '' };
+        const limit = Math.min(ids.length, Math.max(1, Math.trunc(Number(maxEmbed) || ids.length)));
+        const batchSize = Math.max(1, Math.trunc(Number(channel.config.batchSize) || 16));
+        let embedded = 0;
+        let mode = '';
+        let model = '';
+        let lastError = '';
+        for (let at = 0; at < limit; at += batchSize) {
+            const batch = ids.slice(at, Math.min(at + batchSize, limit));
+            const info = await ensureKbEmbeddings(handle, batch, {
+                config: channel.config,
+                // 只有显式 local-hash 能接受「没有真向量」；本机/远端失败一律不回填哈希向量。
+                strict: channel.route !== 'local-hash',
+            });
+            mode = info.mode || mode;
+            if (!info.ok) {
+                lastError = info.error;
+                break;
+            }
+            embedded += info.embedded;
+            if (info.embedded === 0) break;
+            if (typeof onBatch === 'function') {
+                try { onBatch(embedded, limit); } catch { /* 进度回调不能打断补向量 */ }
+            }
+        }
+        if (embedded > 0 && lastError === '') model = asText(channel.localInfo?.model ?? channel.config.model);
+        return { ok: lastError === '', embedded, mode, model, route: channel.route, error: lastError };
     }
 
     /**
@@ -3423,8 +3490,9 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         // 摘要正文的来源块可能在别的文件夹里：受限会话下逐条核来源，越界的不进候选
         // （否则预览与 kb-read 都会把范围外内容带出来）。
         const visible = [];
+        const scoped = await scopedKbRows(scope);
         for (const row of rows) {
-            if (await summarySourcesVisible(scope, row.chunkIds)) visible.push(summaryHitOf(row));
+            if (await summarySourcesVisible(scope, row.chunkIds, scoped)) visible.push(summaryHitOf(row));
         }
         return visible;
     }
@@ -3550,44 +3618,46 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
     }
 
     /**
-     * 向量 + 词法混合检索（第八十五轮）。只在**配置了远端 embedding（或显式 local）**时启用：
-     * 没有真实语义向量时，本地哈希向量与词法高度重合，拿它做召回只会把「弃答」变松。
+     * 解析这一轮实际可用的向量通道（第一百一十九轮把 hybridKbSearch 里的判断抽出来）：
+     * 检索与入库共用同一份口径 —— 否则会出现「检索说没有向量通道、入库却按另一套算」。
+     *
+     * waitMs=0 表示不等待本地进程启动（调用方自己决定等多久）；检索只等 2 秒，
+     * 入库/补向量可以等满 startupTimeoutMs。
      */
-    async function hybridKbSearch({ query, limit, tier, path, origin, folder, recursive, exact = false, scope = null, diagnostics = null }) {
+    async function kbEmbeddingChannel({ waitMs = 0 } = {}) {
         // 先按「通道」定实际走哪条路（第一百零四轮）：以前只判断 localEnabled，
         // 结果 mode:'off' 也会起本地进程、mode:'remote' 会被本地抢占。现在
         // off → 纯词法；local → 本地推理，没开才用本地哈希；remote → 只走远端；
         // auto → 本地推理优先，其次远端，都没有就纯词法。
-        //
-        // 第一百零三轮：本地推理按需拉起本机服务，当成远端通道用（同一套
-        // OpenAI 兼容 /v1/embeddings，向量化逻辑不重复实现）。起不来就**明确
-        // 退回词法检索**：缺什么写进 diagnostics，由 kbSearch 附在词法结果上 ——
-        // 不能静默当成「没有向量」。
         const localConfig = normalizeLocalEmbeddingConfig(config.embedding.local);
         const route = embeddingRouteOf({
             mode: config.embedding.mode,
             localEnabled: localConfig.enabled,
             remoteReady: canUseRemoteEmbedding(config.embedding),
         });
-        if (route === 'off' || route === 'none') return null;
+        if (route === 'off') {
+            return { ok: false, route, config: null, localInfo: null, error: '向量检索已在设置里关掉：只走词法。' };
+        }
+        if (route === 'none') {
+            return {
+                ok: false, route, config: null, localInfo: null,
+                error: '没有配置向量通道：打开本机推理，或填远端 baseURL 与模型。',
+            };
+        }
         let localInfo = null;
         let embeddingConfig = config.embedding;
         if (route === 'local') {
-            // 只等 2 秒：冷启动实测 45–120 秒，检索不能跟着卡住。等不到就让进程在后台
-            // 继续起，这一次明确退回词法并说「正在启动」，下次检索多半就能用上向量。
-            localInfo = await ensureLocalEmbedding({ config: localConfig, kbDir: kbDbDir(), waitMs: 2000 });
+            // 第一百零三轮：本地推理按需拉起本机服务，当成远端通道用（同一套
+            // OpenAI 兼容 /v1/embeddings，向量化逻辑不重复实现）。起不来就**明确
+            // 退回词法检索**：缺什么写进 diagnostics，由 kbSearch 附在词法结果上 ——
+            // 不能静默当成「没有向量」。
+            localInfo = await ensureLocalEmbedding({ config: localConfig, kbDir: kbDbDir(), waitMs });
             if (!localInfo.ok) {
-                if (diagnostics !== null && typeof diagnostics === 'object') {
-                    diagnostics.embedding = {
-                        mode: 'local',
-                        model: LOCAL_EMBEDDING_MODEL,
-                        degraded: localInfo.starting !== true,
-                        starting: localInfo.starting === true,
-                        error: localInfo.error,
-                        local: localEmbeddingStatus(),
-                    };
-                }
-                return null;
+                return {
+                    ok: false, route, config: null, localInfo,
+                    starting: localInfo.starting === true,
+                    error: localInfo.error,
+                };
             }
             embeddingConfig = {
                 ...config.embedding,
@@ -3603,7 +3673,37 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         }
         const remote = canUseRemoteEmbedding(embeddingConfig);
         // local-hash 是唯一允许「没有远端端点」的路径；其余走到这里 remote 必须为真。
-        if (route !== 'local-hash' && !remote) return null;
+        if (route !== 'local-hash' && !remote) {
+            return { ok: false, route, config: null, localInfo, error: '向量通道配置不完整：缺 baseURL 或模型。' };
+        }
+        return { ok: true, route, config: embeddingConfig, localInfo, remote };
+    }
+
+    /**
+     * 向量 + 词法混合检索（第八十五轮）。只在**配置了远端 embedding（或显式 local）**时启用：
+     * 没有真实语义向量时，本地哈希向量与词法高度重合，拿它做召回只会把「弃答」变松。
+     */
+    async function hybridKbSearch({ query, limit, tier, path, origin, folder, recursive, exact = false, scope = null, diagnostics = null }) {
+        // 只等 2 秒：冷启动实测 45–120 秒，检索不能跟着卡住。等不到就让进程在后台
+        // 继续起，这一次明确退回词法并说「正在启动」，下次检索多半就能用上向量。
+        const channel = await kbEmbeddingChannel({ waitMs: 2000 });
+        if (!channel.ok) {
+            if (channel.route === 'local' && channel.localInfo !== null && diagnostics !== null && typeof diagnostics === 'object') {
+                diagnostics.embedding = {
+                    mode: 'local',
+                    model: LOCAL_EMBEDDING_MODEL,
+                    degraded: channel.starting !== true,
+                    starting: channel.starting === true,
+                    error: channel.error,
+                    local: localEmbeddingStatus(),
+                };
+            }
+            return null;
+        }
+        const route = channel.route;
+        const localInfo = channel.localInfo;
+        const embeddingConfig = channel.config;
+        const remote = channel.remote === true;
         const wantedPath = asText(path) === '' ? '' : relativeInside(path);
         const filters = {
             origin: origin === 'global' || origin === 'workspace' ? origin : '',
@@ -3619,30 +3719,48 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
             // 摘要块不是 chunks，单独查一层再并入词法候选；否则生成得了、检索不到。
             // 摘要正文的来源块可能在会话范围外：这里与词法路径用同一条核验。
             const summaryHits = [];
+            const scopedRows = await scopedKbRows(scope);
             for (const row of handle.searchSummaries({ query, limit: candidateLimit, filters })) {
-                if (await summarySourcesVisible(scope, row.chunkIds)) summaryHits.push(summaryHitOf(row));
+                if (await summarySourcesVisible(scope, row.chunkIds, scopedRows)) summaryHits.push(summaryHitOf(row));
             }
             const lexicalHits = [...summaryHits, ...handle.searchLexical({ query, limit: candidateLimit, filters })];
             // 只有显式 local-hash 才接受「没有真向量也继续」；remote / local 推理失败
             // 一律退回词法（返回 null），不拿哈希向量冒充语义召回。
             const strictEmbed = route !== 'local-hash';
             const queryVector = await embedTexts({ texts: [query], config: embeddingConfig, strict: strictEmbed });
-            if (!queryVector.ok) return null;
-            const chunkIds = handle.allChunkIds({ filters }).slice(0, 2000);
-            // 补嵌入预算：本机推理一次检索最多补 64 块；远端通道放宽到 512（它快得多，
-            // 但仍比「一次补完几千块」可控）。没补到的块这一轮不参与向量召回。
-            const embedInfo = await ensureKbEmbeddings(handle, chunkIds, {
-                config: embeddingConfig,
-                strict: strictEmbed,
-                maxEmbed: localInfo === null ? 512 : 64,
-            });
-            const vectorHits = handle.searchVector({ vector: queryVector.vectors[0], limit: candidateLimit, filters, ann: config.ann });
-            const embeddingMeta = {
-                mode: localInfo === null ? embedInfo.mode : 'local',
-                model: queryVector.model,
-                degraded: embedInfo.degraded === true,
-                ...(localInfo === null ? {} : { local: localEmbeddingStatus() }),
-            };
+            // 向量通道这一轮不可用（远端挂了 / 本地服务还没起来 / 预算用完）：不再退回
+            // 「按 manifest 顺序读块文件」的慢路径 —— 词法与摘要刚刚已经查到了，直接按
+            // 纯词法返回。那条慢路径在几千块时约 1 s，且只能读到前 KB_SEARCH_CHUNKS 块；
+            // SQLite 里的 FTS 结果本来就是同一批词法命中，没有理由丢掉重算。
+            let embedInfo = null;
+            let vectorHits = [];
+            if (queryVector.ok) {
+                // 补嵌入预算：本机推理一次检索最多补 64 块；远端通道放宽到 512（它快得多，
+                // 但仍比「一次补完几千块」可控）。没补到的块这一轮不参与向量召回。
+                // 只捞「缺向量」的块，LIMIT 直接给到预算：以前先取全量块 id 再逐块点查，
+                // 块越多这段固定开销越大，且与本次查询完全无关。
+                const maxEmbed = localInfo === null ? 512 : 64;
+                embedInfo = await ensureKbEmbeddings(handle, handle.missingChunkIds({ filters, limit: maxEmbed }), {
+                    config: embeddingConfig,
+                    strict: strictEmbed,
+                    maxEmbed,
+                    totalMissing: handle.countMissingChunks({ filters }),
+                });
+                vectorHits = handle.searchVector({ vector: queryVector.vectors[0], limit: candidateLimit, filters, ann: config.ann });
+            }
+            const embeddingMeta = queryVector.ok
+                ? {
+                    mode: localInfo === null ? embedInfo.mode : 'local',
+                    model: queryVector.model,
+                    degraded: embedInfo.degraded === true,
+                    ...(localInfo === null ? {} : { local: localEmbeddingStatus() }),
+                }
+                : {
+                    mode: localInfo === null ? 'remote' : 'local',
+                    model: asText(queryVector.model),
+                    degraded: true,
+                    error: asText(queryVector.error) || '向量化这一轮不可用，已按纯词法返回。',
+                };
             let fused = fuseKbHits(lexicalHits, vectorHits, config.hybrid);
             // 没有真实远端通道时，向量只能给词法命中加权，不能单独把「弃答」翻成命中。
             if (fused.length === 0 || (lexicalHits.length === 0 && !remote)) {
@@ -3702,7 +3820,8 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
                 hits, matched: fused.length, truncated: fused.length > hits.length,
                 reason: fused.length > 0 ? 'hits' : 'no-overlap',
                 docs, docsRead: docs, bounded: false, chunks: fused.length, chunksMissing: 0,
-                budgetChars: KB_HIT_PREVIEW, maxChunks: KB_SEARCH_CHUNKS, engine: 'sqlite-hybrid',
+                budgetChars: KB_HIT_PREVIEW, maxChunks: KB_SEARCH_CHUNKS,
+                    engine: queryVector.ok ? 'sqlite-hybrid' : 'sqlite-lexical',
                 weights: { lexical: config.hybrid.lexicalWeight, vector: config.hybrid.vectorWeight },
                 embedding: embeddingMeta,
                 selector: { mode: config.selector.mode, applied: selectorApplied, selected: selectedCount },
@@ -3761,6 +3880,136 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         return { action: 'kb-related', chunkId: asText(chunkId), items: result, total: result.length };
     }
 
+    /**
+     * 两块相似度（第一百一十三轮）：面板上「选两块 → 量一量像不像」的后端。
+     *
+     * 两路都算，各自标 available：
+     *   - vector：索引里两块都有向量时给余弦（-1..1）；
+     *   - lexical：bigram 词表的 Jaccard，**始终能算** —— 没有向量 / 索引打不开时，
+     *     用户仍然想知道「字面重不重合」，不能因为向量缺席就整条拒绝。
+     * 两块是同一块、或读不到正文时直接报错：那是调用错误，不该给一个 0 分糊弄过去。
+     */
+    async function kbCompare({ a = '', b = '', sessionScope = null } = {}) {
+        const leftId = asText(a);
+        const rightId = asText(b);
+        if (leftId === '' || rightId === '') throw new Error('kb-compare 需要两块 id（a / b）。');
+        if (leftId === rightId) throw new Error('两块 id 相同，不能和自己比。');
+        const readOne = async (id) => {
+            const found = await kbRead({ id, scope: sessionScope });
+            const chunk = Array.isArray(found?.chunks) ? found.chunks[0] : null;
+            if (chunk === null) throw new Error('读不到块：' + id);
+            return {
+                id: String(chunk.id ?? id),
+                n: Number(chunk.n) || 1,
+                docId: String(found.docId ?? ''),
+                docPath: String(found.path ?? ''),
+                title: String(found.title ?? ''),
+                text: String(chunk.text ?? ''),
+            };
+        };
+        const [left, right] = [await readOne(leftId), await readOne(rightId)];
+        const leftTerms = new Set(kbTerms(left.text));
+        const rightTerms = new Set(kbTerms(right.text));
+        let shared = 0;
+        for (const term of leftTerms) if (rightTerms.has(term)) shared += 1;
+        const union = leftTerms.size + rightTerms.size - shared;
+        const lexicalScore = union === 0 ? 0 : shared / union;
+        const vector = await withKbDb(async (handle) => {
+            const leftVector = handle.embeddingFor(left.id);
+            const rightVector = handle.embeddingFor(right.id);
+            if (leftVector === null || rightVector === null) {
+                const missing = leftVector === null && rightVector === null ? 'both' : (leftVector === null ? 'a' : 'b');
+                return { available: false, reason: 'missing', missing };
+            }
+            if (leftVector.dim !== rightVector.dim) return { available: false, reason: 'dim', dims: [leftVector.dim, rightVector.dim] };
+            return {
+                available: true,
+                score: cosineSimilarity(leftVector.vector, rightVector.vector),
+                dim: leftVector.dim,
+                model: leftVector.model === rightVector.model ? leftVector.model : (leftVector.model + ' vs ' + rightVector.model),
+            };
+        });
+        return {
+            action: 'kb-compare',
+            a: { id: left.id, n: left.n, docId: left.docId, docPath: left.docPath, title: left.title, chars: left.text.length, terms: leftTerms.size },
+            b: { id: right.id, n: right.n, docId: right.docId, docPath: right.docPath, title: right.title, chars: right.text.length, terms: rightTerms.size },
+            lexical: { score: lexicalScore, shared, union },
+            // sqlite 打不开时 withKbDb 返回 null：这不是「没有向量」，是「问不了」。
+            vector: vector === null
+                ? { available: false, reason: 'index' }
+                : {
+                    available: vector.available === true,
+                    ...(vector.available === true
+                        ? { score: Math.max(-1, Math.min(1, Number(vector.score) || 0)), dim: vector.dim, model: vector.model }
+                        : { reason: String(vector.reason || 'missing'), ...(vector.missing ? { missing: vector.missing } : {}), ...(vector.dims ? { dims: vector.dims } : {}) }),
+                },
+        };
+    }
+
+    /**
+     * 补向量（第一百一十九轮）：面板上「补向量（N 块）」按钮的后端。
+     *
+     * 只补缺的：先 countMissingChunks 报总数，再 missingChunkIds 取一批（limit），
+     * embedChunkIds 按批写。返回的 pending 是**补完之后**还缺多少 —— 按钮上的数字
+     * 该跟着减小，而不是拿开始时的总数糊弄。
+     */
+    async function kbEmbed({ path = '', limit = 200 } = {}) {
+        const wantedPath = asText(path);
+        let docId = '';
+        if (wantedPath !== '') {
+            const found = await kbRead({ path: wantedPath });
+            docId = asText(found?.docId);
+            if (docId === '') throw new Error('读不到这份文档：' + wantedPath);
+        }
+        const filters = docId === '' ? {} : { docId };
+        const channel = await kbEmbeddingChannel({
+            waitMs: Math.max(5_000, normalizeLocalEmbeddingConfig(config.embedding.local).startupTimeoutMs),
+        });
+        if (!channel.ok) {
+            const pending = await withKbDb(async (handle) => handle.countMissingChunks({ filters }));
+            return {
+                ok: false, action: 'kb-embed', embedded: 0, pending: pending ?? 0, total: pending ?? 0,
+                mode: '', model: '', route: String(channel.route ?? ''), error: channel.error,
+            };
+        }
+        const cap = Math.max(1, Math.min(2_000, Math.trunc(Number(limit) || 200)));
+        const result = await withKbDb(async (handle) => {
+            await syncKbIndex(handle);
+            const before = handle.countMissingChunks({ filters });
+            if (before === 0) return { embedded: 0, pending: 0, total: 0, error: '' };
+            const ids = handle.missingChunkIds({ filters, limit: cap });
+            const info = await embedChunkIds(handle, ids, channel, { maxEmbed: ids.length });
+            return {
+                embedded: info.embedded,
+                pending: handle.countMissingChunks({ filters }),
+                total: before,
+                error: info.error,
+            };
+        });
+        if (result === null) throw new Error('本机没有可用的 sqlite：向量暂时补不了。');
+        return {
+            ok: result.error === '', action: 'kb-embed',
+            embedded: result.embedded, pending: result.pending, total: result.total,
+            mode: String(channel.config.mode || channel.route), model: asText(channel.localInfo?.model ?? channel.config.model),
+            route: channel.route,
+            ...(result.error ? { error: result.error } : {}),
+        };
+    }
+
+    /** 全库向量覆盖（第一百一十九轮）：给面板「补向量（N 块）」按钮与设置页报数。 */
+    async function kbEmbeddingStats() {
+        const stats = await withKbDb(async (handle) => {
+            const totals = handle.stats();
+            return {
+                chunks: Number(totals.chunks ?? 0),
+                embedded: Number(totals.embeddings ?? 0),
+                pending: handle.countMissingChunks({ filters: {} }),
+            };
+        });
+        // sqlite 打不开时如实说「问不了」，不要报成 0 块。
+        return stats ?? { chunks: 0, embedded: 0, pending: 0, unavailable: true };
+    }
+
     async function kbSummarize({ title = '', text = '', chunkIds = [], docId = '', sessionScope = null } = {}) {
         const body = asText(text);
         if (body === '') throw new Error('kb-summarize 需要 text（摘要正文）。');
@@ -3808,10 +4057,11 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         // 来源块也核一遍：标题 / 摘要元数据同样不该跨文件夹回显。
         const folderOf = handle.db.prepare('SELECT folder FROM docs WHERE id = ? LIMIT 1');
         const visible = [];
+        const scopedRows = await scopedKbRows(sessionScope);
         for (const item of all) {
             const row = folderOf.get(item.docId);
             if (!scopeAllows(sessionScope, row === undefined ? '' : String(row.folder ?? ''))) continue;
-            if (!(await summarySourcesVisible(sessionScope, item.chunkIds))) continue;
+            if (!(await summarySourcesVisible(sessionScope, item.chunkIds, scopedRows))) continue;
             visible.push(item);
         }
         const start = Math.max(0, Math.trunc(Number(offset)) || 0);
@@ -4161,7 +4411,7 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         });
         return saved ?? 0;
     }
-    async function kbIngest({ path = '', tier = '', scope = '', folder = null, displayPath = '', sourceTitle = '', ai = false, aiModel = '', aiChunking = null, aiSummary = null, aiEstimate = false, aiResume = false, aiRunLimit = 0, sessionScope = null, sourceRoot = null, bodyText = null, ocr = false, onProgress = null } = {}) {
+    async function kbIngest({ path = '', tier = '', scope = '', folder = null, displayPath = '', sourceTitle = '', ai = false, aiModel = '', aiChunking = null, aiSummary = null, aiEstimate = false, aiResume = false, aiRunLimit = 0, sessionScope = null, sourceRoot = null, bodyText = null, bodyImages = null, maxTextChars = 0, ocr = false, ocrRunner = null, ocrAuto = false, onProgress = null } = {}) {
         // 内部参数，不是工具/路由参数：上传通道把内容写在 OS 私有临时目录里，抽取时以它
         // 为根（path 仍是相对该根的临时名）。公共契约没变 —— 只有 kbUpload 会传，
         // 并且必须同时给 displayPath，临时文件名不会漏进 manifest。tools.js 逐字段
@@ -4204,14 +4454,18 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         // 不是源文件抽出来的 —— 临时源文件可能根本不存在（`text` 通道没有二进制）。
         // 单文档上限仍按旧口径守住，别让一次识别把整本扫描件塞进一个 manifest 行。
         const givenText = typeof bodyText === 'string' ? bodyText : null;
+        // 分片合并（第一百一十五轮）：一份 PDF 按页拆过之后正文会超过「单文档 2 MB 字符」
+        // 的旧口径。上限仍在（防止把整本书塞进一条 manifest），但按合并通道放宽。
+        const textCap = Number.isFinite(Number(maxTextChars)) && Number(maxTextChars) > 0
+            ? Number(maxTextChars) : KB_MAX_DOC_BYTES;
         const ext = extname(relPosix).slice(1).toLowerCase();
         const binaryExt = ext === 'pdf' || ext === 'docx' || ext === 'pptx' || ext === 'xlsx'
             || ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp' || ext === 'gif';
         let info = null;
         if (givenText !== null) {
             if (givenText.trim() === '') throw new Error(`「${shownPath}」的正文是空的，没有可入库的内容。`);
-            if (givenText.length > KB_MAX_DOC_BYTES) {
-                throw new Error(`识别结果有 ${givenText.length} 字符，超过 kb 的单文档上限 ${KB_MAX_DOC_BYTES} 字符。`
+            if (givenText.length > textCap) {
+                throw new Error(`正文有 ${givenText.length} 字符，超过 kb 的单文档上限 ${textCap} 字符。`
                     + '先按卷 / 章拆开再入库 —— kb 有意不复制大文件进工作目录。');
             }
         } else {
@@ -4240,26 +4494,58 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
             resolve: (target) => resolve(rootDir, target),
         };
         let extracted = null;
+        // 自动识别（第一百一十六轮）：没有文本层的页/文件，不再要求用户先逐片点
+        // 「识别文字」。ocrAuto 只表示「缺文本层才识别」，有正文的页一律不动 ——
+        // 既省钱，也避免把已经抽好的正文再抄一遍（抄一遍只会引入识别误差）。
+        const ocrCapable = ocrAuto === true && typeof ocrRunner === 'function';
+        const canAutoOcr = ocrCapable && aiEstimate !== true;
+        let autoOcr = null;
+        // 预估只回答「这份要不要识别」，绝不替用户花识别费：没有正文时先记下来，
+        // 等确认入库才真正调用 OCR。
+        let ocrPending = false;
         if (givenText === null) {
             try {
                 extracted = await extractKbSource({ root: rootDir, path: relPosix, env: pdfEnv, maxBytes: KB_EXTRACT_MAX_BYTES });
             } catch (error) {
-                throw new Error(`读不了「${shownPath}」：${error?.message ?? error}`);
+                const code = error?.code ?? '';
+                // kb_engine_missing 也交给 OCR：本机没装 PDF 引擎时，识别通道仍可能可用，
+                // 这比「先装引擎」更接近用户想要的「一键入库」。
+                if (!ocrCapable || (code !== 'kb_no_text_layer' && code !== 'kb_parse_failed'
+                    && code !== 'kb_encrypted' && code !== 'kb_engine_missing')) {
+                    throw new Error(`读不了「${shownPath}」：${error?.message ?? error}`);
+                }
+                extracted = null;
+                ocrPending = aiEstimate === true;
             }
         }
-        let text = givenText === null ? extracted.text : givenText;
+        let text = givenText === null ? String(extracted?.text ?? '') : givenText;
+        if (givenText === null && text.trim() === '' && canAutoOcr) {
+            report({ phase: 'ocr', done: 0, total: 1, name: shownPath });
+            autoOcr = await ocrRunner({ path: join(rootDir, relPosix), name: sourceTitle || shownPath });
+            text = String(autoOcr?.text ?? '');
+            report({ phase: 'ocr', done: 1, total: 1, name: shownPath, pages: Number(autoOcr?.pageCount) || 0 });
+            if (text.trim() === '') {
+                throw new Error(`「${shownPath}」没有文本层，识别也没有返回正文：换个更清晰的扫描件，或先转成图片再试。`);
+            }
+        }
+        if (autoOcr !== null) ocr = true;
         report({ phase: 'chunks', chars: text.length });
         const assetKey = createHash('sha1').update(displayRel + '\u0000' + text, 'utf8').digest('hex').slice(0, 12);
         const images = [];
-        if (Array.isArray(extracted?.images) && extracted.images.length > 0) {
+        // bodyImages：分片合并通道把各页段抽出来的图片单独交进来（正文已经是拼好的
+        // 字符串，抽取器那一路没有输出）。两条来源合并成一串，资产命名仍按顺序编号。
+        const allImages = Array.isArray(extracted?.images) && extracted.images.length > 0
+            ? extracted.images
+            : (Array.isArray(bodyImages) ? bodyImages : []);
+        if (allImages.length > 0) {
             // 先把「正文里的图片引用 + 待落盘清单」算出来；真正的资产写入放到
             // aiEstimate 的只读分支之后（见下面 aiEstimate !== true 的守卫）。
             // 预估是纯只读操作：连 assets/<key>/ 空目录都不能留，否则一次「只看
             // 要花多少钱」的调用就会在知识库里留下孤儿资产。
             const files = [];
             const lines = [];
-            for (let at = 0; at < extracted?.images.length; at += 1) {
-                const image = extracted.images[at];
+            for (let at = 0; at < allImages.length; at += 1) {
+                const image = allImages[at];
                 const safeName = basename(String(image.name ?? 'image')).replace(/[^\w.-]+/g, '_') || ('image-' + (at + 1));
                 const fileName = (at + 1) + '-' + safeName;
                 const relAsset = posix.join('assets', assetKey, fileName);
@@ -4286,6 +4572,15 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         // 显式要求 AI 但设置里还是 off：如实拒绝，不静默退回确定性切块假装成功。
         if (ai === true && aiCfg.mode === 'off') {
             throw new Error('AI 建库未启用：设置里的 memory.llm.mode 仍是 off（默认）。先选通道与模型，或这次先不带 ai:true 走确定性切块。');
+        }
+        if (aiEstimate === true && (ocrPending || (text.trim() === '' && ocrCapable))) {
+            return {
+                action: 'kb-ingest', dryRun: true, path: shownPath, chars: 0,
+                estimate: null,
+                ai: { mode: aiCfg.mode, available: true, calls: 0, summaries: 0 },
+                ocrNeeded: true,
+                note: '扫描件：确认后会先自动识别文字，再切片与摘要（识别费用另计，不含在这张模型预估里）。',
+            };
         }
         if (aiEstimate === true && aiCfg.mode === 'off') {
             return { action: 'kb-ingest', dryRun: true, path: shownPath, chars: text.length, estimate: { ...estimateKbLlmJob(text, aiCfg), calls: 0, batches: 0 }, ai: { mode: 'off' }, note: 'AI 未启用：将走确定性切块，不调用模型。' };
@@ -4322,6 +4617,18 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         let aiStateKey = '';
         if (aiWanted) {
             const estimate = estimateKbLlmJob(text, aiCfg);
+            // 0 次调用的预估必须连金额一起归零：预算 / 通道 / 重复这几个分支不会花一分钱，
+            // 回执却带着全量价格的话，用户会以为「已经花了」。
+            const idleEstimate = () => ({
+                ...estimate,
+                batches: 0,
+                calls: 0,
+                estimatedInputTokens: 0,
+                estimatedOutputTokens: 0,
+                overBudget: false,
+                cache: { cachedInputTokens: 0, sharePercent: 0 },
+                price: { ...estimate.price, inputUSD: 0, outputUSD: 0, totalUSD: 0, upperUSD: 0, savingsUSD: 0, savingsPercent: 0, cachedInputTokens: 0 },
+            });
             // 同内容是否需要模型，必须先于预算 / 宿主可用性判断：重入只改档、搬
             // 文件夹、回执「未改动」时根本不调用模型，不能被 overBudget 或
             // hostLlm 不可用挡住。范围闸门已在上面跑过，这里只读清单。
@@ -4338,7 +4645,7 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
                     return {
                         action: 'kb-ingest', dryRun: true, path: shownPath, chars: text.length,
                         // 0 次调用就不该再报「N 批」；正文规模仍由 chars / units 表达。
-                        estimate: { ...estimate, batches: 0, calls: 0, estimatedInputTokens: 0, estimatedOutputTokens: 0, overBudget: false },
+                        estimate: idleEstimate(),
                         ai: { ...aiReceipt, available: true, calls: 0, summaries: 0 },
                         duplicate: true,
                         note: '同一版内容与切块档已经在库里：实际入库会直接回执「未改动」，0 次模型调用；来源档 / 文件夹的重入只改清单，不重跑模型。',
@@ -4350,7 +4657,7 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
                     const reason = '宿主没有可用的 llm 服务（host 通道的 ctx.llm 不可达）。';
                     return {
                         action: 'kb-ingest', dryRun: true, path: shownPath, chars: text.length,
-                        estimate: { ...estimate, batches: 0, calls: 0, estimatedInputTokens: 0, estimatedOutputTokens: 0, overBudget: false },
+                        estimate: idleEstimate(),
                         ai: { ...aiReceipt, available: false, calls: 0, reason },
                         note: reason + '这次不会发起任何模型请求；改选 openai 兼容通道，或先在宿主里配置模型后再预估。',
                     };
@@ -4467,6 +4774,22 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
                     ...(aiWanted ? { ai: { ...aiReceipt, summaries: summarySaved, ...(aiSameNote === '' ? {} : { note: aiSameNote }) } } : {}),
                 };
             }
+            // 入库同时生成向量（第一百一十九轮）：以前只有检索顺手补，而且一次最多 64 块，
+            // 上传完打开块清单几乎全是「无向量」。这里在写库前解析通道（可能拉起本机推理，
+            // 冷启动 45–120 秒；检索那条路只等 2 秒，这里可以等满 startupTimeoutMs）。
+            let embedChannel = null;
+            let embedChannelError = '';
+            try {
+                embedChannel = await kbEmbeddingChannel({
+                    waitMs: Math.max(5_000, normalizeLocalEmbeddingConfig(config.embedding.local).startupTimeoutMs),
+                });
+                if (!embedChannel.ok) {
+                    embedChannelError = embedChannel.error;
+                    embedChannel = null;
+                }
+            } catch (error) {
+                embedChannelError = String(error?.message ?? error);
+            }
             // 先切块（纯函数，确定性），切不出正文就明确报错，不写一份空文档进 kb。
             const at = nowIso();
             // 两条切块路径都走同一个 overlapChunks：模型切片按小节分组，与结构切块的
@@ -4579,12 +4902,53 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
             const cleanup = await finishKbWrite(store, journal);
             // 入库后把 SQLite 索引跟上（索引是加速层：打不开就跳过，不影响入库）。
             // 这样「全局库」在第一次入库后就真的存在，而不是等第一次检索 / 建边才现建。
+            // 顺手把这一份的向量补上（第一百一十九轮）：以前只有检索顺手补、一次最多 64 块，
+            // 上传完打开块清单几乎全是「无向量」。向量失败绝不回滚已提交的正文。
+            let embedReceipt = null;
             try {
                 await withKbDb(async (handle) => {
                     await syncKbIndex(handle);
+                    if (embedChannel !== null) {
+                        const ids = chunks.map((chunk) => chunk.id);
+                        const missing = handle.countMissingChunks({ filters: { docId } });
+                        if (missing > 0) {
+                            report({ phase: 'embed', done: 0, total: ids.length });
+                            const info = await embedChunkIds(handle, ids, embedChannel, {
+                                maxEmbed: ids.length,
+                                onBatch: (done, total) => report({ phase: 'embed', done, total }),
+                            });
+                            embedReceipt = {
+                                embedded: info.embedded,
+                                pending: handle.countMissingChunks({ filters: { docId } }),
+                                mode: info.mode,
+                                model: info.model,
+                                route: info.route,
+                                error: info.error,
+                            };
+                        } else {
+                            embedReceipt = {
+                                embedded: 0, pending: 0, mode: '',
+                                model: asText(embedChannel.localInfo?.model ?? embedChannel.config.model),
+                                route: embedChannel.route, error: '',
+                            };
+                        }
+                    } else if (embedChannelError !== '') {
+                        embedReceipt = {
+                            embedded: 0, pending: handle.countMissingChunks({ filters: { docId } }),
+                            mode: '', model: '', route: '', error: embedChannelError,
+                        };
+                    }
                     return true;
                 });
-            } catch { /* 索引失败不阻塞入库 */ }
+            } catch (error) {
+                // 索引都打不开时也别把整次入库判失败：正文已经提交了，向量留待「补向量」。
+                if (embedReceipt === null) {
+                    embedReceipt = {
+                        embedded: 0, pending: chunks.length, mode: '', model: '', route: '',
+                        error: String(error?.message ?? error),
+                    };
+                }
+            }
             let summaryCount = 0;
             if (aiPayload.length > 0) {
                 try { summaryCount = await saveKbSummaries(docId, aiPayload); } catch (error) { aiReceipt.summaryError = String(error?.message ?? error); }
@@ -4598,6 +4962,7 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
                 chars: text.length, bytes: byteLength(text), tier: realTier,
                 folder: row.folder, unchanged: false, replaced, counts, origin: store.id, evidence,
                 ...(aiWanted ? { ai: { ...aiReceipt, summaries: summaryCount } } : {}),
+                ...(embedReceipt === null ? {} : { embedding: embedReceipt }),
                 images, warnings: extracted?.warnings ?? [],
                 ...(ocr === true ? { ocr: true } : {}),
                 ...(legacyRow === undefined ? {} : { removedOcrNote: legacyRow.path }),
@@ -4618,17 +4983,43 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
     async function kbUpload({
         name = '', folder = '', data = null, text = null, ocr = false, tier = '', scope = '',
         ai = false, aiModel = '', aiChunking = null, aiSummary = null, aiEstimate = false, aiResume = false, aiRunLimit = 0,
+        stage = null, ocrRunner = null,
         onProgress = null,
     } = {}) {
-        // 两条入库通道（第一百零一轮）：
+        // 三条入库通道：
         //   - `data`：二进制上传，落私有临时目录再抽取（原路径，未动）。
         //   - `text`：**现成正文**，不落临时文件、不抽取 —— OCR 结果要写回「源文件自己的
         //     那一份文档」时走这条，二进制已经被识别过一遍，再传一次既慢又可能超限。
+        //   - `stage`：大文件分片（第一百一十三轮）—— 内容早就按页拆在服务端暂存里，
+        //     这里按 (token, index) 取回那一份，客户端不必再传 100 MB 的 base64。
+        let givenData = data;
+        let stagedPart = null;
+        // merge=true（第一百一十五轮）：一次把那本 PDF 的所有分片合成**一份文档** ——
+        // 分片只存在于服务端暂存里，客户端带 token 来取；正文按页序拼接后走正文通道。
+        let mergedStage = null;
+        if (stage !== null && typeof stage === 'object' && (typeof text !== 'string')) {
+            if (stage.merge === true) {
+                // ocr='auto'（第一百一十六轮）：没有文本层的页段在服务端自动识别，
+                // 再和已有正文按页序拼成一篇 —— 用户只需要「添加文件 → 确认」。
+                mergedStage = await kbStageMergedBody({
+                    token: stage.token,
+                    readOnly: aiEstimate === true,
+                    ocr: ocr === 'auto' || ocr === true,
+                    ocrRunner,
+                    onProgress,
+                });
+            } else {
+                stagedPart = await kbStageReadPart({ token: stage.token, index: stage.index });
+                givenData = stagedPart.bytes;
+            }
+        }
         const givenText = typeof text === 'string' ? text : null;
-        if (givenText === null) {
-            if (!Buffer.isBuffer(data) || data.length === 0) throw new Error('上传内容为空。');
-            if (data.length > KB_EXTRACT_MAX_BYTES) {
-                throw new Error(`文件有 ${data.length} 字节，超过单文件上限 ${KB_EXTRACT_MAX_BYTES} 字节。`);
+        if (mergedStage !== null) {
+            // 正文已由暂存分片拼好，不再有临时文件这一路。
+        } else if (givenText === null) {
+            if (!Buffer.isBuffer(givenData) || givenData.length === 0) throw new Error('上传内容为空。');
+            if (givenData.length > KB_EXTRACT_MAX_BYTES) {
+                throw new Error(`文件有 ${givenData.length} 字节，超过单文件上限 ${KB_EXTRACT_MAX_BYTES} 字节。`);
             }
         } else if (givenText.trim() === '') {
             throw new Error('正文是空的，没有可入库的内容。');
@@ -4655,6 +5046,76 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
             aiRunLimit,
             onProgress,
         };
+        if (mergedStage !== null) {
+            // 合并通道：分片正文 + 各页段的图片一起交给 kbIngest，落成一条 manifest 行
+            // （一个 docId）。预估（aiEstimate）不写库、也不消费暂存，方便用户改主意。
+            const skippedNote = mergedStage.skipped.length === 0 ? '' : mergedStage.skipped
+                .map((one) => (one.from > 0
+                    ? '第 ' + one.from + (one.to > one.from ? '–' + one.to : '') + ' 页'
+                    : '其中一段')
+                    + (one.reason === 'too_large' ? '单段超过 8 MB' : one.reason === 'missing' ? '分片缺失' : '没有可抽的正文'))
+                .join('；');
+            const ocrParts = Array.isArray(mergedStage.ocrParts) ? mergedStage.ocrParts : [];
+            const ocrPages = ocrParts.reduce((sum, one) => sum + (Number(one.pages) || 0), 0);
+            if (aiEstimate === true && String(mergedStage.text || '').trim() === '') {
+                // 整本扫描 PDF：预估只回答「要识别、要花多少页」，不写库、不消费暂存、
+                // 也绝不发识别请求。确认后 kbUpload 才会带 ocrRunner 重走合并通道。
+                const candidates = Array.isArray(mergedStage.ocrCandidates) ? mergedStage.ocrCandidates : [];
+                const pagesNeed = candidates.reduce((sum, one) => sum + (Number(one.pages) || 0), 0);
+                return {
+                    action: 'kb-ingest',
+                    dryRun: true,
+                    path: displayPath,
+                    chars: 0,
+                    estimate: null,
+                    ocrNeeded: true,
+                    ai: null,
+                    merged: {
+                        name: safeName,
+                        parts: mergedStage.parts.length,
+                        pages: mergedStage.pages,
+                        skipped: mergedStage.skipped,
+                        ocrParts: [],
+                        ocrPages: 0,
+                        ocrCandidates: candidates,
+                        note: (pagesNeed > 0 ? '整本 ' + pagesNeed + ' 页都没有文本层' : '整本都没有文本层')
+                            + '：确认后先自动识别这些页，再按页序切片合并成一条文档。',
+                    },
+                    note: '扫描件：确认后会先自动识别文字，再切片与摘要（识别费用另计，不含在这张模型预估里）。',
+                };
+            }
+            const result = await kbIngest({
+                ...ingestCommon,
+                path: safeName,
+                bodyText: mergedStage.text,
+                bodyImages: mergedStage.images,
+                maxTextChars: KB_MAX_MERGED_DOC_CHARS,
+                ocr: ocrParts.length > 0,
+            });
+            if (aiEstimate !== true) await kbStageMarkAllIngested({ token: stage.token });
+            const parts = [
+                '已把 ' + mergedStage.parts.length + ' 段按页序合并成一份文档。',
+            ];
+            if (ocrParts.length > 0) {
+                parts.push('其中 ' + ocrParts.length + ' 段（' + ocrPages + ' 页）没有文本层，已自动识别后并入。');
+            }
+            if (skippedNote !== '') {
+                parts.push('跳过：' + skippedNote
+                    + (ocrRunner === null ? '（这些页没有文本层，可在设置里配好文件识别后重试）' : '（识别也没有拿到正文，请检查原件）') + '。');
+            }
+            return Object.assign({}, result, {
+                merged: {
+                    name: safeName,
+                    parts: mergedStage.parts.length,
+                    pages: mergedStage.pages,
+                    skipped: mergedStage.skipped,
+                    ocrParts,
+                    ocrPages,
+                    ocrCandidates: Array.isArray(mergedStage.ocrCandidates) ? mergedStage.ocrCandidates : [],
+                    note: parts.join(''),
+                },
+            });
+        }
         if (givenText !== null) {
             // 正文入库：`path` 只用来定位范围闸与来源档（工作区根下的同名相对路径），
             // 真正进切块的是 `bodyText` —— kbIngest 不会去 stat 这个文件。
@@ -4682,13 +5143,23 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         };
         try {
             // 写失败也要走 finally 删目录，所以写文件放在 try 里。
-            await writeFile(join(tempDir, tempName), data, { mode: 0o600, flag: 'wx' });
+            await writeFile(join(tempDir, tempName), givenData, { mode: 0o600, flag: 'wx' });
             // 二进制通道的正文来自抽取器，不是 OCR：ocr 标记只在正文通道置位。
-            return await kbIngest({
+            const result = await kbIngest({
                 ...ingestCommon,
                 path: tempName,
                 sourceRoot: tempDir,
+                // 小文件也可能整份是扫描件：数据通道同样按需自动识别（只在该文件
+                // 抽不出文本层时才会发 OCR 请求）。
+                ocrAuto: ocr === 'auto' || ocr === true,
+                ocrRunner,
             });
+            // 这一片已经进了知识库：标记掉，全部消化完就把暂存目录删掉（没消化的
+            // 分片仍要用，所以不能在这里整目录删）。
+            if (stagedPart !== null) {
+                await kbStageMarkIngested({ token: stage.token, index: stage.index });
+            }
+            return result;
         } catch (error) {
             throw new Error(scrubTemp(error?.message ?? error));
         } finally {
@@ -5005,6 +5476,461 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         }
     }
 
+    // ── 大文件分片暂存（第一百一十三轮）─────────────────────────────────────────
+    //
+    // 80 MB 的 PDF 走不了 JSON + base64：base64 先涨三分之一，JSON.parse 再翻一倍
+    // 内存，请求体的上限也拦在外面。这里改成**原始字节上传**（不再 base64），服务端
+    // 按页拆分后把分片留在私有暂存目录，客户端只拿 token 与每片元数据；入库时按
+    // (token, index) 取回那一份，不再重传内容。
+    //
+    // 暂存是**临时副本**，不是知识库：目录在 OS 临时目录里（mkdtemp 不够用，因为
+    // 要跨请求存活），TTL 与数量都封了顶；入库完成或过期就删。
+    const KB_STAGE_MAX_BYTES = 256 * 1024 * 1024;
+    const KB_STAGE_MAX_PARTS = 200;
+    const KB_STAGE_TTL_MS = 6 * 60 * 60 * 1000;
+    const KB_STAGE_KEEP = 20;
+    const KB_STAGE_ROOT = join(tmpdir(), 'dsh-kb-stage');
+
+    /** token 只认 uuid 形状：它直接拼进路径，形状校验就是防穿越。 */
+    const kbStageTokenOk = (token) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(token ?? ''));
+    const kbStageDirOf = (token) => {
+        if (!kbStageTokenOk(token)) throw new Error('暂存 token 不合法（只认服务端发的 uuid）。');
+        return join(KB_STAGE_ROOT, String(token));
+    };
+
+    /** 读暂存清单；过期 / 被清掉时给一句能照做的提示，而不是 ENOENT。 */
+    async function kbStageMetaOf(token) {
+        const dir = kbStageDirOf(token);
+        try {
+            const meta = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf8'));
+            if (meta === null || typeof meta !== 'object') throw new Error('bad meta');
+            return { dir, meta };
+        } catch {
+            throw new Error('这份暂存已经过期或不存在（服务端只保留 ' + (KB_STAGE_TTL_MS / 3600000) + ' 小时）：请重新选择文件。');
+        }
+    }
+
+    /** 清过期的与超量的暂存目录（best-effort；失败不影响这次上传）。 */
+    async function kbStageSweep() {
+        let entries = [];
+        try { entries = await readdir(KB_STAGE_ROOT, { withFileTypes: true }); } catch { return; }
+        const alive = [];
+        for (const entry of entries) {
+            if (!entry.isDirectory()) continue;
+            const dir = join(KB_STAGE_ROOT, entry.name);
+            try {
+                const info = await stat(dir);
+                if (Date.now() - info.mtimeMs > KB_STAGE_TTL_MS) {
+                    await rm(dir, { recursive: true, force: true }).catch(() => {});
+                    continue;
+                }
+                alive.push({ dir, mtimeMs: info.mtimeMs });
+            } catch { /* 并发被删掉了 */ }
+        }
+        alive.sort((left, right) => left.mtimeMs - right.mtimeMs);
+        while (alive.length > KB_STAGE_KEEP - 1) {
+            const victim = alive.shift();
+            await rm(victim.dir, { recursive: true, force: true }).catch(() => {});
+        }
+    }
+
+    /** 分片上传的文件名：只收 PDF，路径分隔符与 Windows 保留字符都压平。 */
+    function kbStageSafeName(name) {
+        const rawName = basename(String(name ?? '').replace(/\\/g, '/'));
+        const safeName = rawName.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/^\.+/, '').trim() || ('upload-' + randomUUID().slice(0, 8));
+        if (extname(safeName).toLowerCase() !== '.pdf') {
+            throw new Error('只有 PDF 支持分片上传；其它格式请先压小到 24 MB 以内。');
+        }
+        return safeName;
+    }
+
+    /** 源文件已落在 dir/source.pdf 之后的公共后半段：拆页 → 逐片预抽取 → 写清单。 */
+    async function kbStageBuild({ safeName, dir, token, sourceAbs, bytes }) {
+        const env = { root: dir, resolve: (target) => resolve(dir, String(target ?? '')) };
+        const split = await pdfSplit(sourceAbs, {
+            outDir: join(dir, 'parts'),
+            targetBytes: 4 * 1024 * 1024,
+            maxParts: KB_STAGE_MAX_PARTS,
+        }, env, null);
+        const stem = safeName.replace(/\.pdf$/i, '').replace(/[\\/:*?"<>|]/g, '-').slice(0, 60) || '文档';
+        const parts = [];
+        for (let at = 0; at < split.parts.length; at += 1) {
+            const part = split.parts[at];
+            const partName = stem + '（第' + part.from + (part.to === part.from ? '' : '-' + part.to) + '页）.pdf';
+            const partBytes = await readFile(part.path);
+            // 分片超过 8 MB 时不能再喂回 kbPreview（它会再进拆分分支）：直接标 too_large。
+            const preview = partBytes.length <= KB_EXTRACT_MAX_BYTES
+                ? await kbPreview({ name: partName, data: partBytes })
+                : {
+                    kind: 'too_large', ocrEligible: true, chars: 0, chunks: 0, head: '',
+                    truncated: false, images: 0,
+                    note: '这一页段仍有 ' + partBytes.length + ' 字节，超过单份 8 MB：可单独点「识别文字」。',
+                };
+            parts.push({
+                index: at,
+                name: partName,
+                file: basename(String(part.file)),
+                from: part.from,
+                to: part.to,
+                pages: part.pages,
+                bytes: part.bytes,
+                kind: String(preview.kind || 'unknown'),
+                ocrEligible: preview.ocrEligible === true,
+                chars: Number(preview.chars) || 0,
+                chunks: Number(preview.chunks) || 0,
+                head: String(preview.head || ''),
+                truncated: preview.truncated === true,
+                images: Number(preview.images) || 0,
+                note: String(preview.note || ''),
+            });
+        }
+        const meta = {
+            token,
+            name: safeName,
+            bytes,
+            pages: split.pages,
+            createdAt: new Date().toISOString(),
+            parts,
+        };
+        await writeFile(join(dir, 'meta.json'), JSON.stringify(meta), { mode: 0o600 });
+        // 源文件不再需要：分片已经覆盖每一页；留着只会让暂存翻倍。
+        await rm(sourceAbs, { force: true }).catch(() => {});
+        return {
+            action: 'kb-stage',
+            token,
+            name: safeName,
+            bytes,
+            pages: split.pages,
+            parts: parts.map(({ file, ...rest }) => rest),
+            note: '文件有 ' + bytes + ' 字节，已在服务端按页拆成 ' + parts.length
+                + ' 份（每份目标不超过 4 MB）：逐份确认入库，不再重传内容。',
+        };
+    }
+
+    /**
+     * 暂存一份大 PDF：写源文件 → 按页拆 → 逐片预抽取（只算字符 / 块数 / 摘要预览）。
+     *
+     * 返回**不带 data**：分片正文在服务端，客户端拿到的只是元数据与 token。真正的
+     * 抽取发生在入库时（kbUpload 走 stage 分支），这里只回答「拆成几份、每份大概
+     * 是什么」——与 kbPreview 的契约一致：预览不写 manifest、不建块、不调模型。
+     *
+     * @param {{name?: string, data?: Buffer}} input
+     */
+    async function kbStage({ name = '', data = null } = {}) {
+        if (!Buffer.isBuffer(data) || data.length === 0) throw new Error('暂存内容为空。');
+        if (data.length > KB_STAGE_MAX_BYTES) {
+            throw new Error('文件有 ' + data.length + ' 字节，超过分片上传上限 ' + KB_STAGE_MAX_BYTES + ' 字节：请先压小或按章拆开。');
+        }
+        const safeName = kbStageSafeName(name);
+        await kbStageSweep();
+        const token = randomUUID();
+        const dir = join(KB_STAGE_ROOT, token);
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        const sourceAbs = join(dir, 'source.pdf');
+        try {
+            await writeFile(sourceAbs, data, { mode: 0o600 });
+            return await kbStageBuild({ safeName, dir, token, sourceAbs, bytes: data.length });
+        } catch (error) {
+            await rm(dir, { recursive: true, force: true }).catch(() => {});
+            const clean = String(error?.message ?? error).split(dir).join('').split(join(dir, 'parts')).join('');
+            throw new Error(clean || '暂存这份 PDF 失败。');
+        }
+    }
+
+    /**
+     * 同 kbStage，但正文已经在临时文件里（HTTP 路由流式落盘后走这条）：
+     * 56 MB 不再先堆成 Buffer，再写第二遍。
+     *
+     * @param {{name?: string, path?: string}} input
+     */
+    async function kbStageFromFile({ name = '', path = '' } = {}) {
+        const source = String(path ?? '');
+        if (source === '') throw new Error('暂存内容为空。');
+        let info;
+        try {
+            info = await stat(source);
+        } catch {
+            throw new Error('上传内容已不在临时目录里。');
+        }
+        if (!info.isFile() || info.size === 0) throw new Error('暂存内容为空。');
+        if (info.size > KB_STAGE_MAX_BYTES) {
+            throw new Error('文件有 ' + info.size + ' 字节，超过分片上传上限 ' + KB_STAGE_MAX_BYTES + ' 字节：请先压小或按章拆开。');
+        }
+        const safeName = kbStageSafeName(name);
+        await kbStageSweep();
+        const token = randomUUID();
+        const dir = join(KB_STAGE_ROOT, token);
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        const sourceAbs = join(dir, 'source.pdf');
+        try {
+            await rename(source, sourceAbs);
+            return await kbStageBuild({ safeName, dir, token, sourceAbs, bytes: info.size });
+        } catch (error) {
+            await rm(dir, { recursive: true, force: true }).catch(() => {});
+            // rename 失败时源文件仍归调用方所有（例如跨盘 EXDEV）：这里不能替他删。
+            const clean = String(error?.message ?? error).split(dir).join('').split(join(dir, 'parts')).join('');
+            throw new Error(clean || '暂存这份 PDF 失败。');
+        }
+    }
+
+    /** 取一份暂存分片的正文（OCR / 需要原始字节时用）。 */
+    async function kbStageReadPart({ token = '', index = 0 } = {}) {
+        const { dir, meta } = await kbStageMetaOf(token);
+        const at = Math.trunc(Number(index));
+        const part = (Array.isArray(meta.parts) ? meta.parts : []).find((item) => Number(item.index) === at);
+        if (part === undefined || part === null) throw new Error('暂存里没有第 ' + (Number.isFinite(at) ? at + 1 : 1) + ' 份。');
+        const bytes = await readFile(join(dir, 'parts', basename(String(part.file))));
+        return { dir, meta, part, bytes };
+    }
+
+    /** 面板取一份分片（base64 回传，供「识别文字」使用）。 */
+    async function kbStagePart({ token = '', index = 0 } = {}) {
+        const loaded = await kbStageReadPart({ token, index });
+        return {
+            action: 'kb-stage-part',
+            token: String(token),
+            index: Number(loaded.part.index),
+            name: String(loaded.part.name ?? ''),
+            bytes: loaded.bytes.length,
+            data: loaded.bytes.toString('base64'),
+        };
+    }
+
+    /** 合并后的单文档字符上限：旧口径 2 MB 只适合「一篇文章」，合订本按这个上限收。 */
+    const KB_MAX_MERGED_DOC_CHARS = 16 * 1024 * 1024;
+
+    /**
+     * 把一份暂存 PDF 的所有分片按页序合并成一份正文（第一百一十五轮）。
+     *
+     * 需求是「拆开的多个 PDF 也应该只有一个文档」：分片只是传输/抽取的中间形态，
+     * 入库时应该回到「一本 PDF = 一条文档 = 一个 docId」。这里逐片抽取，再把正文用
+     * 空行拼起来、图片按出现顺序累积；结果缓存在暂存目录里（merged.json + 图片文件），
+     * 于是「先预估再入库」不会把同一本 PDF 抽两遍。
+     *
+     * 抽不出正文的页段（扫描件 / 单段仍超 8 MB / 分片缺失）不静默丢：记进 skipped，
+     * 回执里逐段列出页范围，让用户知道哪些页要单独识别。
+     *
+     * @param {{token?: string}} input
+     * @returns {Promise<{text: string, images: Array<{name: string, data: Buffer}>,
+     *   parts: Array<object>, pages: number, skipped: Array<{from: number, to: number, reason: string}>}>}
+     */
+    async function kbStageMergedBody({ token = '', readOnly = false, ocr = false, ocrRunner = null, onProgress = null } = {}) {
+        const report = (event) => {
+            if (typeof onProgress !== 'function') return;
+            try { onProgress(event); } catch { /* 进度回调不能打断入库 */ }
+        };
+        const canOcr = ocr === true && typeof ocrRunner === 'function';
+        const { dir, meta } = await kbStageMetaOf(token);
+        const assetDir = join(dir, 'merged-assets');
+        const cachedFile = join(dir, 'merged.json');
+        const loadCached = async () => {
+            try {
+                const saved = JSON.parse(await readFile(cachedFile, 'utf8'));
+                if (saved === null || typeof saved !== 'object' || typeof saved.text !== 'string'
+                    || !Array.isArray(saved.images)) return null;
+                // 缓存必须和这次请求的 OCR 档一致：只读预估缓存里没有识别结果，
+                // 真入库时若拿它复用，扫描页就会被静默当成「没有正文」。
+                if ((saved.ocr === true) !== canOcr) return null;
+                const images = [];
+                for (const image of saved.images) {
+                    const file = basename(String(image?.file ?? ''));
+                    if (file === '') return null;
+                    images.push({ name: String(image.name ?? 'image'), data: await readFile(join(assetDir, file)) });
+                }
+                return {
+                    text: saved.text,
+                    images,
+                    parts: Array.isArray(saved.parts) ? saved.parts : [],
+                    pages: Number(saved.pages) || 0,
+                    skipped: Array.isArray(saved.skipped) ? saved.skipped : [],
+                    ocrParts: Array.isArray(saved.ocrParts) ? saved.ocrParts : [],
+                    ocrCandidates: Array.isArray(saved.ocrCandidates) ? saved.ocrCandidates : [],
+                };
+            } catch {
+                // 缓存不完整（进程被杀、目录被 sweep 掉一半）就重建，不把半份正文当全文。
+                return null;
+            }
+        };
+        const cached = await loadCached();
+        if (cached !== null) return cached;
+        const parts = (Array.isArray(meta.parts) ? meta.parts : [])
+            .slice()
+            .sort((left, right) => (Number(left.index) || 0) - (Number(right.index) || 0));
+        if (parts.length === 0) throw new Error('这份暂存里没有可合并的分片。');
+        const env = { root: dir, resolve: (target) => resolve(dir, String(target ?? '')) };
+        const texts = [];
+        const images = [];
+        const skipped = [];
+        const ocrParts = [];
+        const ocrCandidates = [];
+        let ocrDone = 0;
+        for (const part of parts) {
+            const from = Number(part.from) || 0;
+            const to = Number(part.to) || 0;
+            const file = basename(String(part.file ?? ''));
+            if (file === '') {
+                skipped.push({ from, to, reason: 'missing' });
+                continue;
+            }
+            let bytes = null;
+            try {
+                bytes = await readFile(join(dir, 'parts', file));
+            } catch {
+                skipped.push({ from, to, reason: 'missing' });
+                continue;
+            }
+            let text = '';
+            let needOcr = false;
+            if (bytes.length > KB_EXTRACT_MAX_BYTES) {
+                // 超过 8 MB 的分片仍然可以识别（OCR 通道 24 MB）；识别不了才记 too_large。
+                if (bytes.length <= KB_PREVIEW_OCR_MAX_BYTES) needOcr = true;
+                else { skipped.push({ from, to, reason: 'too_large' }); continue; }
+            } else {
+                try {
+                    const extracted = await extractKbSource({
+                        root: dir,
+                        path: posix.join('parts', file),
+                        env,
+                        maxBytes: KB_EXTRACT_MAX_BYTES,
+                    });
+                    text = String(extracted?.text ?? '');
+                    if (extracted?.kind === 'image' || text.trim() === '') {
+                        needOcr = true;
+                    } else if (!readOnly) {
+                        // 预估是只读的：不收集图片、不落 merged-assets，免得一次「看要花多少钱」
+                        // 就在暂存目录里写下一堆图片（真入库时会再抽一次，代价可接受）。
+                        for (const image of Array.isArray(extracted?.images) ? extracted.images : []) {
+                            images.push({ name: String(image.name ?? 'image'), data: image.data });
+                        }
+                    }
+                } catch (error) {
+                    const code = error?.code ?? '';
+                    if (code === 'kb_no_text_layer' || code === 'kb_parse_failed'
+                        || code === 'kb_encrypted' || code === 'kb_engine_missing') {
+                        needOcr = true;
+                    } else {
+                        skipped.push({ from, to, reason: 'unreadable' });
+                        continue;
+                    }
+                }
+            }
+            if (needOcr) {
+                // 预估绝不识别：OCR 是付费调用，不能因为「看一眼要多少钱」就发出去。
+                if (readOnly) {
+                    ocrCandidates.push({ from, to, pages: Number(part.pages) || (to - from + 1) });
+                    continue;
+                }
+                if (!canOcr) {
+                    skipped.push({ from, to, reason: 'no_text' });
+                    continue;
+                }
+                report({ phase: 'ocr', done: ocrDone, total: parts.length, from, to });
+                const out = await ocrRunner({ path: join(dir, 'parts', file), name: String(part.name ?? '') });
+                text = String(out?.text ?? '');
+                ocrDone += 1;
+                if (text.trim() === '') {
+                    skipped.push({ from, to, reason: 'ocr_empty' });
+                    continue;
+                }
+                ocrParts.push({
+                    from, to,
+                    pages: Number(part.pages) || 0,
+                    chars: text.length,
+                    truncated: Array.isArray(out?.truncatedPages) ? out.truncatedPages.length : 0,
+                });
+                report({ phase: 'ocr', done: ocrDone, total: parts.length, from, to, pages: Number(out?.pageCount) || 0 });
+            }
+            if (text.trim() !== '') texts.push(text.trimEnd());
+        }
+        if (texts.length === 0 && readOnly && ocrCandidates.length > 0) {
+            // 整本都是扫描页：预估不能识别（要花钱），但也不能报错 —— 回一份「空正文 +
+            // 待识别页段」的元数据，由 kbUpload 变成 ocrNeeded 的预估回执，确认后才识别。
+            return {
+                text: '',
+                images: [],
+                parts,
+                pages: Number(meta.pages) || 0,
+                skipped,
+                ocrParts: [],
+                ocrCandidates,
+                ocr: canOcr,
+            };
+        }
+        if (texts.length === 0) {
+            throw new Error('这份 PDF 的分片都没有可合并的正文：自动识别也没有成功。请检查 设置 → 办公模式 → 文件识别（OCR）里的 Key 与地址，或先对原文件做 OCR 再入库。');
+        }
+        const text = texts.join('\n\n');
+        if (readOnly) {
+            return { text, images: [], parts, pages: Number(meta.pages) || 0, skipped, ocrParts: [], ocrCandidates, ocr: canOcr };
+        }
+        // 缓存图片：merged.json 记元数据，字节落 merged-assets/。目录随暂存一起过期。
+        await mkdir(assetDir, { recursive: true });
+        const cachedImages = [];
+        for (let at = 0; at < images.length; at += 1) {
+            const safe = basename(String(images[at].name || 'image')).replace(/[^\w.-]+/g, '_') || 'image';
+            const name = (at + 1) + '-' + safe;
+            await writeFile(join(assetDir, name), images[at].data);
+            cachedImages.push({ name: images[at].name || safe, file: name });
+        }
+        const result = {
+            text,
+            images,
+            parts,
+            pages: Number(meta.pages) || 0,
+            skipped,
+            ocrParts,
+            ocrCandidates,
+            ocr: canOcr,
+        };
+        await writeFile(cachedFile, JSON.stringify({
+            text,
+            images: cachedImages,
+            parts: result.parts.map((one) => ({
+                index: one.index, name: one.name, from: one.from, to: one.to, pages: one.pages,
+            })),
+            pages: result.pages,
+            skipped,
+            ocr: canOcr,
+            ocrParts,
+            ocrCandidates,
+        }), { mode: 0o600 });
+        return result;
+    }
+
+    /** 合并入库成功后整份暂存都没用了：直接删目录（不用逐片标记）。 */
+    async function kbStageMarkAllIngested({ token = '' } = {}) {
+        try {
+            const dir = kbStageDirOf(token);
+            await rm(dir, { recursive: true, force: true });
+        } catch { /* 删不掉就等 TTL / 数量上限兜底 */ }
+    }
+
+    /** 丢弃一份暂存（用户取消 / 全部入库完成后清理）。 */
+    async function kbStageDrop({ token = '' } = {}) {
+        const dir = kbStageDirOf(token);
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+        return { action: 'kb-stage-drop', token: String(token), dropped: true };
+    }
+
+    /** 入库成功后标记这一片已消化；全部消化完就删暂存目录。 */
+    async function kbStageMarkIngested({ token = '', index = 0 } = {}) {
+        try {
+            const { dir, meta } = await kbStageMetaOf(token);
+            const at = Math.trunc(Number(index));
+            let changed = false;
+            for (const part of Array.isArray(meta.parts) ? meta.parts : []) {
+                if (Number(part.index) === at && part.ingested !== true) { part.ingested = true; changed = true; }
+            }
+            if (!changed) return;
+            if (meta.parts.every((part) => part.ingested === true)) {
+                await rm(dir, { recursive: true, force: true }).catch(() => {});
+                return;
+            }
+            await writeFile(join(dir, 'meta.json'), JSON.stringify(meta), { mode: 0o600 });
+        } catch { /* 标记失败不影响入库结果，TTL 会兜底 */ }
+    }
+
+
     // ── 会话级知识库范围 ──────────────────────────────────────────────────────
     //
     // 第九十几轮：聊天框左侧选定的虚拟文件夹属于**会话**，不是检索提示词。这里只在
@@ -5084,14 +6010,21 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
      * 不说明是哪一块，也不列范围外的目录名）。共享同一份内容的范围内文档不会误伤 ——
      * 判定用的是「范围内是否存在同 hash 的文档」，而不是块的 doc_id 归属。
      */
-    async function summarySourcesVisible(scope, chunkIds) {
+    /** 受限会话下的 manifest 快照：一批摘要核来源块时共用一份，不要每条重读全量 manifest。 */
+    async function scopedKbRows(scope) {
+        const bound = scopeFolderOf(scope);
+        if (bound === null || bound === '') return null;
+        return (await kbRows()).filter((row) => scopeAllows(scope, row.folder));
+    }
+
+    async function summarySourcesVisible(scope, chunkIds, preloaded = null) {
         const bound = scopeFolderOf(scope);
         if (bound === null || bound === '') return true;
         const ids = (Array.isArray(chunkIds) ? chunkIds : []).map((item) => asText(item)).filter((item) => item !== '');
         // 旧摘要 / 外部写入的摘要可能没有可核对的来源块 id：受限会话里无法证明它来自
         // 范围内，按不可见处理（fail-closed）；全库会话在上一行已经放行，不受影响。
         if (ids.length === 0) return false;
-        const rows = (await kbRows()).filter((row) => scopeAllows(scope, row.folder));
+        const rows = preloaded === null ? (await scopedKbRows(scope)) : preloaded;
         for (const id of ids) {
             const match = /^kb:([0-9a-fA-F]{6,}):(\d+)$/.exec(id);
             if (match === null) return false;
@@ -5298,6 +6231,17 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
             if (wantedChunk > 0 && picked.length === 0) {
                 throw new Error(`「${row.path}」第 ${wantedChunk} 块的正文读不到（块文件缺失或坏了）。`);
             }
+            // 块头 / 来源 / 档位都是**文档级**的，在这里现取现拼（块文件里没有这些字段：
+            // 两份内容相同的文档共用同一批块，写进块文件就会互相覆盖）。
+            const pickedChunks = picked.map((chunk) => ({
+                ...chunk,
+                path: row.path,
+                tier: row.tier,
+                at: row.at,
+                header: chunkHeaderOf({ outline: chunk.outline, source: row.path, at: row.at }),
+                spanText: spanText(chunk.span),
+            }));
+            const readEmbedded = await kbEmbeddedInfo(pickedChunks.map((chunk) => chunk.id));
             return {
                 action: 'kb-read',
                 docId: row.id,
@@ -5306,16 +6250,9 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
                 title: row.title,
                 tier: row.tier,
                 at: row.at,
-                // 块头 / 来源 / 档位都是**文档级**的，在这里现取现拼（块文件里没有这些字段：
-                // 两份内容相同的文档共用同一批块，写进块文件就会互相覆盖）。
-                chunks: picked.map((chunk) => ({
-                    ...chunk,
-                    path: row.path,
-                    tier: row.tier,
-                    at: row.at,
-                    header: chunkHeaderOf({ outline: chunk.outline, source: row.path, at: row.at }),
-                    spanText: spanText(chunk.span),
-                })),
+                chunks: readEmbedded.ok
+                    ? pickedChunks.map((chunk) => ({ ...chunk, embedded: readEmbedded.ids.has(String(chunk.id)) }))
+                    : pickedChunks,
                 chunks_total: row.chunks,
                 chunks_missing: row.chunks - all.length,
                 total: wanted.length,
@@ -5417,6 +6354,18 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
                 : candidates[0];
             if (row === undefined) continue;
             const all = await loadKbChunks(store.paths.kb, row.hash, row.chunks);
+            // 「这一块有没有向量」是索引里的派生事实，块文件里没有；一次批量问清楚
+            // （拿不到就不标，不把未知说成没有）。
+            const chunkList = all.map((chunk) => ({
+                id: chunk.id,
+                n: chunk.n,
+                chars: chunk.text.length,
+                span: chunk.span,
+                spanText: spanText(chunk.span),
+                outline: chunk.outline,
+                header: chunkHeaderOf({ outline: chunk.outline, source: row.path, at: row.at }),
+            }));
+            const embeddedInfo = await kbEmbeddedInfo(chunkList.map((chunk) => chunk.id));
             return {
                 action: 'kb-doc',
                 docId: row.id,
@@ -5430,15 +6379,10 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
                 // 块是源文的切片；按序拼回去就是可编辑的整篇（多空一行，重切时会被
                 // splitDocument 归一掉）。只给面板回填，不参与检索。
                 text: all.map((chunk) => chunk.text).join('\n\n'),
-                chunks: all.map((chunk) => ({
-                    id: chunk.id,
-                    n: chunk.n,
-                    chars: chunk.text.length,
-                    span: chunk.span,
-                    spanText: spanText(chunk.span),
-                    outline: chunk.outline,
-                    header: chunkHeaderOf({ outline: chunk.outline, source: row.path, at: row.at }),
-                })),
+                chunks: embeddedInfo.ok
+                    ? chunkList.map((chunk) => ({ ...chunk, embedded: embeddedInfo.ids.has(String(chunk.id)) }))
+                    : chunkList,
+                ...(embeddedInfo.ok ? { chunks_embedded: chunkList.filter((chunk) => embeddedInfo.ids.has(String(chunk.id))).length } : {}),
                 chunks_total: row.chunks,
                 chunks_missing: row.chunks - all.length,
                 total: all.length,
@@ -6661,10 +7605,23 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
             const stones = await loadTombstones(store.paths);
             dangling += storeDangling;
             tombstoneCount += stones.length;
+            // 容量分布（第一百三十八轮）：只给总量看不出「为什么下沉总是迫在眉睫」——
+            // critical 占比过高时，能拿来腾空间的条目已经没几条了。字节口径与
+            // enforceCapacity 的 targetUsage 完全一致（正文 + 分隔符）。
+            const hotUsage = {};
+            for (const target of MEMORY_TARGETS) {
+                const usage = targetUsage(loaded.entries, target);
+                const limit = target === 'user' ? config.userLimitBytes : config.projectLimitBytes;
+                const criticalBytes = loaded.entries
+                    .filter((entry) => entry.target === target && entry.importance === 'critical')
+                    .reduce((sum, entry) => sum + byteLength(entry.content) + byteLength(ENTRY_DELIMITER), 0);
+                hotUsage[target] = { ...usage, limit, criticalBytes };
+            }
             perStore.push({
                 id: store.id,
                 dir: relPath(base, store.paths.dir),
                 hot: loaded.entries.length,
+                hotUsage,
                 ledger: (await loadLedger(store.paths)).length,
                 archive: archived,
                 // 归档的**摘要文件**数：面板的容量条要的是它（上限 archiveKeep 管的就是
@@ -6722,6 +7679,10 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         kbIngest,
         kbUpload,
         kbPreview,
+        kbStage,
+        kbStageFromFile,
+        kbStagePart,
+        kbStageDrop,
         kbRead,
         kbDoc,
         kbList,
@@ -6734,6 +7695,9 @@ export function createMemory({ root, memory = {}, llm = null, gallery = null }) 
         kbLink,
         kbUnlink,
         kbRelated,
+        kbCompare,
+        kbEmbed,
+        kbEmbeddingStats,
         kbSummarize,
         kbSummaries,
         kbSummariesCount,
@@ -6789,14 +7753,19 @@ async function enforceCapacity(paths, entries, config) {
         // limit - pointerBytes 一路下沉会把「预留」变成「多留一份」，最后连
         // critical 也被吃掉 —— 实测过。
         const hasPointer = entries.some((entry) => entry.id === ARCHIVE_POINTER_ID && entry.target === target);
+        const nowMs = Date.now();
         const demote = (allowCritical) => {
-            // 「更旧」用**插入次序**判断，不用时间戳：同一毫秒内连着写多条时
-            // updatedAt 完全相同，按它会退化成按 id 随机挑一个下沉。
+            // 「更旧」按**读取次序的逆序**：读的时候同重要度内新的在前（recencyPriorOf），
+            // 忘的时候就从最旧的开始忘。这样两条契约天然一致 ——「你最后才看到的，最先被忘掉」。
+            // 用 updatedAt 而不是插入次序，是为了让**改过的条目**（replace 刷新了 updatedAt）
+            // 不被当成旧的：一条被反复校正的 low 比一条从没动过的同辈更该留下。
+            // 同一毫秒连写时先验相同，退回插入次序 —— 稳定排序的副产品不该是契约。
             const candidates = entries
-                .map((entry, index) => ({ entry, index }))
+                .map((entry, index) => ({ entry, index, prior: recencyPriorOf(entry.updatedAt, nowMs) }))
                 .filter(({ entry }) => entry.target === target && entry.id !== ARCHIVE_POINTER_ID
                     && (allowCritical || entry.importance !== 'critical'))
                 .sort((left, right) => (IMPORTANCE_RANK[right.entry.importance] - IMPORTANCE_RANK[left.entry.importance])
+                    || (left.prior - right.prior)
                     || (left.index - right.index));
             const victim = candidates[0]?.entry;
             if (victim === undefined) return false;
@@ -6895,7 +7864,9 @@ function hotLines(hot) {
                 : `｜来源 ${files.slice(0, 3).join(' ')}${files.length > 3 ? ' …' : ''}`;
             lines.push(`- [${item.importance}]${id}${originTag(item.origin)} ${item.text.replace(/\s*\n\s*/g, ' ')}${basis}${from}`);
         }
-        lines.push(`  ${usageLine(target, hot.targets[target])}`);
+        // 空层已经用「（空）」说过一次了，再报「0 条 / 0 字节（上限 N）」是同一句话说两遍；
+        // 用量只在真的有内容（或快满）时才有信息量。
+        if (hot.targets[target].entryCount > 0) lines.push(`  ${usageLine(target, hot.targets[target])}`);
     }
     return lines;
 }
@@ -6950,7 +7921,7 @@ function sliceNote(layer, label) {
 /** 渲染 action:'read' 的结果。 */
 export function renderRead(result) {
     const title = result.layer === 'all' ? '三层' : result.layer === 'hot' ? '热记忆' : result.layer === 'ledger' ? '台账' : '归档';
-    const lines = [`📒 记忆读取（${title}）${result.query ? `：${result.query}` : ''}`];
+    const lines = [`📒 记忆（${title}）${result.query ? `：${result.query}` : ''}`];
     const windowed = result.window !== undefined;
     // 分区（新-12）：给了 tags / entities 就是**硬隔离**，必须自报口径 —— 读的人
     // 要能一眼看出「这次只看了哪一类」，否则「分区里没有」与「记忆里没有」会混成一件事。
@@ -6970,7 +7941,7 @@ export function renderRead(result) {
         lines.push(`时间窗：${label}${resolved ? `（本地时刻 ${resolved}）` : ''}`);
     }
     if (result.origins !== undefined && result.origins.length > 1) {
-        lines.push(`范围：${result.origins.map((id) => (id === 'global' ? '全局' : '工作区')).join(' + ')}${result.globalDir ? `（全局层 ${result.globalDir}）` : ''}`);
+        lines.push(`范围：${result.origins.map((id) => (id === 'global' ? '全局' : '工作区')).join(' + ')}`);
     }
     if (result.hot !== undefined) {
         lines.push('', ...hotLines(result.hot));
@@ -7062,7 +8033,7 @@ export function renderRead(result) {
         lines.push('', `（召回质量 strict-v1 丢掉了 ${result.qualityDroppedTotal} 条低相关结果：换更准的关键词再试。）`);
     }
     if (result.truncated === true) lines.push('', '（结果已按条数与字符上限截断：要更精确就带 query，或缩小 layer。）');
-    lines.push('', `存哪儿：${result.paths.memory}（USER.md / MEMORY.md / ledger.jsonl / links.jsonl / archive 都是它的投影与分片）`);
+    lines.push('', `存哪儿：${result.paths.memory}`);
     return lines.join('\n');
 }
 
@@ -7194,15 +8165,39 @@ export function tierTag(tier) {
     return '用户提供';
 }
 
+/** 金额文案：小额也保留有效数字（￥/＄ 都用 6 位，免得预估价显示成 $0.00）。 */
+function usdText(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '—';
+    if (n >= 0.01) return '$' + n.toFixed(3);
+    if (n >= 0.000001) return '$' + n.toFixed(6);
+    return '$0';
+}
+
 /** 渲染 kb 入库的回执。 */
 export function renderKbIngest(result) {
     if (result.dryRun === true) {
         const est = result.estimate ?? {};
+        const mode = est.strategy === 'boundary'
+            ? `边界微调（只发 ${est.windows ?? 0} 个边界窗口，不发整篇正文）`
+            : '整篇分组（模型读全文，再分块 / 写摘要）';
         const lines = [
             `🧮 AI 建库预估（没有调用模型）：${result.path}`,
-            `- ${est.chars ?? 0} 字符 / ${est.units ?? 0} 个小节 / ${est.batches ?? 0} 批，预计 ${est.calls ?? 0} 次调用`,
-            `- 预计输入约 ${est.estimatedInputTokens ?? 0} token、输出约 ${est.estimatedOutputTokens ?? 0} token；超预算：${est.overBudget === true ? '是（会被拒绝）' : '否'}`,
+            `- ${est.chars ?? 0} 字符 / ${est.units ?? 0} 个${est.strategy === 'boundary' ? '边界' : '小节'} / ${est.batches ?? 0} 批，预计 ${est.calls ?? 0} 次调用`,
+            `- 方式：${mode}`,
+            `- 预计输入约 ${est.estimatedInputTokens ?? 0} token、输出约 ${est.estimatedOutputTokens ?? 0} token`
+                + (est.estimatedOutputTokensUpper !== undefined && est.estimatedOutputTokensUpper !== est.estimatedOutputTokens
+                    ? `（上界 ${est.estimatedOutputTokensUpper}）` : '')
+                + `；超预算：${est.overBudget === true ? '是（会被拒绝）' : '否'}`,
         ];
+        const price = est.price ?? null;
+        if (price !== null && price.known === true) {
+            lines.push(`- 预计花费约 ${usdText(price.totalUSD)}（输出按上界 ${usdText(price.upperUSD)}）`
+                + `；其中系统提示 ${price.cachedInputTokens ?? 0} token 可命中前缀缓存，命中后约省 ${usdText(price.savingsUSD)}（${price.savingsPercent ?? 0}%）`
+                + `｜价格：models.dev / ${price.model}（输入 ${price.inputPerMTokens}/M、输出 ${price.outputPerMTokens}/M token，USD）`);
+        } else if (price !== null && price.known === false) {
+            lines.push(`- 金额未知：${price.reason ?? 'models.dev 的价格表没收录这个模型'}`);
+        }
         if (asText(result.note) !== '') lines.push('- ' + result.note);
         if (result.ai?.available === false) {
             lines.push('- 通道不可用：这次没有发起任何模型请求；换通道或先配置宿主模型后再预估。');
@@ -7258,6 +8253,19 @@ export function renderKbIngest(result) {
         if (ai.summaries > 0) lines.push(`- 摘要 ${ai.summaries} 条另行存放（摘要不替代原文；检索命中会带原文块 id）。`);
         if (Array.isArray(ai.errors) && ai.errors.length > 0) lines.push(`- 模型调用问题（可观察）：${ai.errors.slice(0, 3).join('；')}`);
         if (ai.summaryError !== undefined) lines.push(`- 摘要保存失败：${ai.summaryError}`);
+    }
+    const embedding = result.embedding;
+    if (embedding !== undefined && embedding !== null) {
+        if (asText(embedding.error) !== '') {
+            lines.push(`- 向量：这一份没补上（${embedding.error}）；正文已入库，之后可以点「补向量」再补。`);
+        } else if (embedding.embedded > 0) {
+            lines.push(`- 向量：已补 ${embedding.embedded} 块${embedding.model === '' ? '' : `（${embedding.model}）`}`
+                + (embedding.pending > 0 ? `，还缺 ${embedding.pending} 块` : '，全部就绪'));
+        } else if (embedding.pending > 0) {
+            lines.push(`- 向量：还缺 ${embedding.pending} 块（没有可用的向量通道？设置里打开本机推理或填远端）。`);
+        } else {
+            lines.push('- 向量：已就绪。');
+        }
     }
     return lines.join('\n');
 }
@@ -7333,12 +8341,16 @@ export function renderKbSearch(result) {
         lines.push('- 弃答是刻意的：kb 的检索是**词法**的（中文 bigram + BM25），查询与正文用词完全对不上时它给不出结果，');
         lines.push('  与其端出「最像的那块」当命中，不如说没有。换更贴近原文的词再试一次，或用 kb-list / kb-read 显式挑读。');
     } else {
-        if (result.engine === 'sqlite-hybrid') {
+        if (result.engine === 'sqlite-hybrid' && result.embedding?.degraded !== true) {
             lines.push('- 排序：SQLite 词法 BM25 + 向量余弦融合'
                 + `（词法 ${result.weights?.lexical ?? '?'} / 向量 ${result.weights?.vector ?? '?'}）`
                 + `；向量 ${result.embedding?.mode === 'local' ? '本地哈希模型' : '远端模型'}`
                 + `${result.selector?.applied === true ? `，已由筛选模型选中 ${result.selector?.selected ?? 0} 块` : '，未筛选'}。`
                 + '分数是**同一批命中里的相对次序**，不是置信度。');
+        } else if (result.engine === 'sqlite-lexical' || (result.engine === 'sqlite-hybrid' && result.embedding?.degraded === true)) {
+            lines.push('- 排序：SQLite 词法 BM25（**这一轮没有向量**：'
+                + (result.embedding?.error ?? '向量通道不可用')
+                + '）。分数是**同一批命中里的相对次序**，不是置信度。');
         } else {
             lines.push('- 排序：正文与块头两路 BM25 各自归一化后加权（正文 0.75 / 块头 0.25）。分数是**同一批命中里的相对次序**，不是置信度。');
         }
@@ -7498,6 +8510,23 @@ export function renderStatus(result) {
     lines.push(`- 层：${Object.entries(result.layers).map(([name, on]) => `${name}${on ? '开' : '关'}`).join(' / ')}`);
     for (const store of result.stores) {
         lines.push(`- ${store.id === 'global' ? '全局' : '工作区'} ${store.dir}：热记忆 ${store.hot} / 台账 ${store.ledger} / 归档 ${store.archive} / 关系 ${store.links}`);
+        // 容量分布：总量之外必须看得见 critical 占了多少 —— 下沉只挑「低重要度 + 旧」，
+        // critical 堆满时这条政策就无从上手，只能开始动 critical。
+        const usage = store.hotUsage ?? {};
+        const parts = [];
+        let nearlyFull = false;
+        for (const target of MEMORY_TARGETS) {
+            const item = usage[target];
+            if (item === undefined || item === null) continue;
+            const percent = item.limit > 0 ? Math.round((item.used / item.limit) * 100) : 0;
+            const criticalShare = item.limit > 0 ? Math.round((item.criticalBytes / item.limit) * 100) : 0;
+            const criticalNote = criticalShare >= 80
+                ? `，critical 占 ${criticalShare}%（再溢出只能从 critical 里腾）`
+                : `，critical 占 ${criticalShare}%`;
+            parts.push(`${target === 'user' ? '用户偏好' : '项目与环境'} ${item.used}/${item.limit} B（${item.entryCount} 条，${percent}%${criticalNote}）`);
+            if (criticalShare >= 80) nearlyFull = true;
+        }
+        if (parts.length > 0) lines.push(`- 容量：${parts.join('；')}${nearlyFull ? '。要留住「必须」条目，先精简或调大上限（设置页「记忆」）。' : ''}`);
     }
     // 可见性（第五十四轮 19-7）：把分散在四个维度上的开关（根 / 目标 / 分区 / 来源档）
     // 在一处说清 —— 读的人不该靠翻配置去猜「这个会话看得见什么」。模型见本包

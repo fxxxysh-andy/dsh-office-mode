@@ -22,6 +22,7 @@ import {
 } from '../engine/kit.js';
 import { DEFAULT_THEME_ID, THEMES, resolveTheme, shadeOf, toHex } from '../engine/theme.js';
 import { looksLikeLatex, looksLikePlainFormula } from './ppt-math.js';
+import { writingLint } from '../writing.js';
 
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -1760,6 +1761,7 @@ function analyzeDocument(documentXml, { reportStrayLatex = true } = {}) {
     };
     const outline = [];
     const warnings = [];
+    const blocks = [];
     const flow = [];
     let headingLevels = [];
     // 目录：条目（TOC1–TOC3 段落）与标题页码都要在分页之后才知道最终值，
@@ -1784,6 +1786,13 @@ function analyzeDocument(documentXml, { reportStrayLatex = true } = {}) {
             const numId = numPr ? asNumber(attr(children(numPr, 'w:numId')[0], 'w:val'), 0) : 0;
             const chunks = paragraphChunks(node);
             const text = chunks.filter((chunk) => chunk.kind === 'text').map((chunk) => chunk.value).join('');
+            // 语言体检要按段看结构；目录条目不进正文，免得「目录」被当成段落。
+            if (text.trim() !== '' && !((TOC_STYLE_LEVEL[styleId] ?? 0) > 0)) {
+                blocks.push({
+                    kind: styleId === 'Title' ? 'title' : info.kind === 'heading' ? 'heading' : 'paragraph',
+                    text: text.trim(),
+                });
+            }
             // 公式按 m:oMath 的个数数，块级（m:oMathPara）与行内共用同一套统计
             const mathNodes = descendants(node, 'm:oMath');
             if (mathNodes.length) stats.formulas += mathNodes.length;
@@ -2063,7 +2072,7 @@ function analyzeDocument(documentXml, { reportStrayLatex = true } = {}) {
     if (!stats.headings && tocSeen) warnings.push('插入了目录域，但文档里没有任何 H1–H3 标题，目录会更新为空');
     if (stats.headings && headingLevels[0] !== 1) warnings.push(`文档第一个标题是 H${headingLevels[0]}，建议以 H1 开头以保持层级完整`);
 
-    return { stats, outline, warnings, page, contentTw, headingPages, tocEntries };
+    return { stats, outline, warnings, blocks, page, contentTw, headingPages, tocEntries };
 }
 
 // ---------------------------------------------------------------- builder
@@ -2460,6 +2469,19 @@ function decodePart(parts, name) {
     return new TextDecoder('utf-8').decode(data);
 }
 
+function blocksToText(blocks) {
+    return blocks.map((block) => (block.kind === 'heading' ? '## ' + block.text : block.text)).join('\n\n');
+}
+
+/** 只抽正文，给编辑反馈用；不返回 stats/outline，避免为了 diff 重跑整套解析。 */
+export function textOfBuffer(buffer) {
+    const parts = unzip(buffer);
+    const documentXml = decodePart(parts, 'word/document.xml');
+    if (documentXml === undefined) return '';
+    const analysis = analyzeDocument(documentXml, { reportStrayLatex: false });
+    return blocksToText(analysis.blocks);
+}
+
 export function read(path, env = {}) {
     const absolute = env.resolve ? env.resolve(path) : path;
     const display = env.root ? displayPath(env.root, absolute) : path;
@@ -2470,6 +2492,14 @@ export function read(path, env = {}) {
     if (documentXml === undefined) throw new Error(`word.read: ${display} 里没有 word/document.xml，不是 .docx`);
     const themeId = detectTheme(decodePart(parts, 'word/styles.xml'));
     const analysis = analyzeDocument(documentXml);
+    const bodyText = blocksToText(analysis.blocks);
+    const language = bodyText.trim() === '' ? null : writingLint(bodyText, { register: 'general', max: 6 });
+    const warnings = [...analysis.warnings];
+    const top = language === null ? [] : language.issues.slice(0, 3);
+    if (top.length > 0) {
+        warnings.push('语言体检：' + top.map((issue) => issue.label + '（' + issue.text.slice(0, 24) + '）').join('；')
+            + '。完整清单用 office.writing.lint。');
+    }
     return {
         ok: true,
         format: 'docx',
@@ -2478,7 +2508,8 @@ export function read(path, env = {}) {
         theme: themeId,
         stats: analysis.stats,
         outline: analysis.outline,
-        warnings: analysis.warnings,
+        language,
+        warnings,
     };
 }
 

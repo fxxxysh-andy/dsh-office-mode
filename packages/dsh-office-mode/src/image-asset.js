@@ -18,8 +18,8 @@ import { sniffImageBytes } from './image-bytes.js';
 /** 单张资产上限：与图库入库上限一致，避免一个响应把内存打满。 */
 export const ASSET_MAX_BYTES = 20 * 1024 * 1024;
 
-/** 允许回给浏览器的图片 MIME（只有可安全当图片渲染的四种位图）。 */
-export const ASSET_SAFE_MIME = Object.freeze(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+/** 允许回给浏览器的图片 MIME（只有可安全当图片渲染的位图：PNG / JPEG / GIF / WebP / AVIF）。 */
+export const ASSET_SAFE_MIME = Object.freeze(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif']);
 
 const SAFE_MIME = new Set(ASSET_SAFE_MIME);
 
@@ -126,7 +126,7 @@ export async function readSafeAsset({ root, relativePath, maxBytes = ASSET_MAX_B
 
     const sniffed = sniffImageBytes(bytes);
     if (sniffed === undefined || !SAFE_MIME.has(sniffed.mime)) {
-        return { ok: false, status: 415, code: 'not-image', error: '只服务 PNG / JPEG / GIF / WebP 位图。' };
+        return { ok: false, status: 415, code: 'not-image', error: '只服务 PNG / JPEG / GIF / WebP / AVIF 位图。' };
     }
 
     return { ok: true, bytes, mime: sniffed.mime, size: bytes.length, relativePath: normalized.relativePath };

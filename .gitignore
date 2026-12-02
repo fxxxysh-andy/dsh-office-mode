@@ -1,12 +1,89 @@
-# 依赖与运行时产物：本插件零第三方依赖，中间产物统一进工作目录的 .office/，不进版本库
+# 分析用脚手架：会话解包、探针脚本、复检输出
+_work/
+
+# 浏览器取证脚手架：CDP 驱动脚本 + 无头浏览器截图（手法见第九轮专题档「诊断手法」一节）。
+# 产物收在 .office/runtime/diag/ 下，规则见下面「办公模式插件的中间产物」一节。
+
+# 依赖与临时产物
 node_modules/
-.office/
-
-# 编辑器与系统杂项
-.DS_Store
-Thumbs.db
 *.log
+*.tsbuildinfo
 
-# 发布资产：release.yml 在 CI 上打出来的 tgz / zip 只挂 Release，不进版本库
-dist/
-*.tgz
+# 在包目录里跑 test/ 时，检索套件的默认落点（`.office/search/<slug>/`）与日志会落在
+# packages/dsh-office-mode/ 下，上面那条根目录规则（`.office/*`）挡不住第二份。
+packages/dsh-office-mode/.office/
+
+# 凭据：github-token.json 里是带 repo scope 的经典 PAT（GitHub 推送用）。
+# 它不是项目产物，一次 `git add .` 就会入库，所以在这里显式排除。
+github-token.json
+
+# 测试中间产物（每次跑 test/ 都会重新生成）：各套件收在自己的
+# .office/runtime/tmp/<suite>/ 子目录里，规则见下面「办公模式插件的中间产物」一节。
+
+# 编辑/调试过程中的 Office 锁文件
+~$*.docx
+~$*.xlsx
+~$*.pptx
+
+# mnemon 的数据根（`.mnemon/`）第四十二轮已从工作区清掉：
+# 长期记忆在第七 / 第八轮迁进 `.office/memory`，两条没迁的 insight 在 mnemon 里
+# 本身就是删除态（migrate 按 deleted_at 跳过），所以整棵树按「运行期数据」处理。
+# 备份留在 `.office/backups/mnemon-20260930/`（不进版本库）。
+# 注意：`migrate` 的默认 `from` 仍然是 `.mnemon`，但这个工作区已经没有它了 ——
+# 要从备份重迁得显式传 `from: '.office/backups/mnemon-20260930'`。
+# 下面这条规则保留：别的目录里若还有 mnemon 数据根，仍不该进版本库。
+.mnemon/
+
+# 办公模式插件的中间产物：全部收在仓库根的一个隐藏目录 .office/ 下 ——
+# 长期数据（memory/、kb/、backups/、search/）留在根上，运行期文件
+# （cache/、tmp/<suite>/、diag/、labeling/）统一在 runtime/ 下，随时可删。
+#
+# 只跟踪热记忆那一层（真源 memory.json + 两份投影），与 mnemon 的做法一致：
+# 人可读的记忆快照值得进版本库、能 diff；台账（ledger.jsonl）、图关系
+# （links.jsonl）与归档（archive/）是随工作积累的机器数据，换台机器可以重建或
+# 从 .mnemon 重迁，不入库。links.jsonl 一并忽略是有意的：它引用的 id 有的落在
+# 归档里，而归档不入库 —— 只跟踪关系会让版本库里的关系指向一堆不存在的条目。
+#
+# 放行目录里的文件必须先放行它的父目录，所以这里先放行 .office/memory/，
+# 再把该目录下的其它东西排除掉，最后逐个放行三个入库文件。
+.office/*
+!.office/memory/
+.office/memory/*
+!.office/memory/memory.json
+!.office/memory/USER.md
+!.office/memory/MEMORY.md
+# 知识库（第四十一轮）：`.office/kb/` 与缓存、检索结果一样是**运行期数据**（外部原文的块与
+# 字符区间），留在磁盘上、不进版本库 —— 上面的 `.office/*` 已经把它整棵排除掉，
+# 这里只写一句说明，免得下一轮有人以为「kb 是交付物、该入库」。
+# .office/backups/ 下的三份源码快照（94 个文件）在 2026-09-24 的搬迁之前就进了
+# 版本库，于是 gitignore 对它们无效。第二十七轮按第十轮留下的建议显式停止跟踪：
+# `git rm -r --cached .office/backups` —— **文件仍留在磁盘上**，只是不再进版本库。
+# 那三份快照是「旧源码的复印件」且含本机绝对路径，留在 HEAD 里
+# 既撑大仓库也把隐私清理过的路径带了回来；要恢复跟踪用 `git add -f`。
+
+# 会话导出（对话附件）与第三方模板包：不是项目产物，不入库。
+# 注：早先的 session.zip / session2.zip / session3.zip 曾随历史轮次进了版本库（第五轮
+# 之后再没加）。第二十七轮按用户明确要求停止跟踪那三份：
+# `git rm --cached session.zip session2.zip session3.zip` —— **文件仍留在磁盘上**，
+# 只是不再进版本库（它们是前几轮诊断的证据来源，本机还要用）。
+# 注意：停止跟踪只改 HEAD/索引，历史提交里的对象仍在 —— 同日已用 `git filter-repo`
+# 把这三份 zip 从全部历史里清掉（仓库对象 34.29 → 23.36 MiB，提交 62 → 61；
+# 旧→新哈希对照表在 `.git/filter-repo/commit-map`，完整旧历史另存 bundle 备份）。
+# 要恢复跟踪用 `git add -f`。
+session*.zip
+thuthesis-v7.7.1/
+thuthesis-*.zip
+
+# test/make-samples.mjs 与 test/make-reference-deck.mjs 的**默认输出目录**（不传参数时落在 test 下）。
+# 规范的样例在仓库根目录的「办公模式示例/」，这里是跑测试时的副产物，不进版本库。
+packages/dsh-office-mode/test/办公模式示例/
+
+# 分析脚手架（.audit-copy/）：每一轮做「整份复制 → 改 → 对照」时把源码、补丁、探针
+# 复制进这个目录。它是一次性材料，而且里面是旧源码的复印件（含本机绝对路径），
+# 不该进版本库 —— 第九十七轮起显式忽略，并把此前跟踪过的两处（仓库根与包目录）
+# 用 git rm -r --cached 停止跟踪；文件仍留在磁盘上，要恢复跟踪用 git add -f。
+.audit-copy/
+# 研究轨迹（.explore-tree/）：graph.json 与 journal.jsonl 由插件自动写出，随会话增长；
+# 插件运行时的临时文件（journal.<时间戳>.jsonl、graph.json.tmp-*）只是写入中转，不入库。
+.explore-tree/journal.*.jsonl
+.explore-tree/graph.json.tmp-*

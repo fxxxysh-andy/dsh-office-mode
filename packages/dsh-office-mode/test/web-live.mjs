@@ -67,7 +67,7 @@ let failed = 0;
  *
  * 为什么需要这一条：`probe()` 的 `ok` 只代表「通道配置齐备」（第三十三轮定的口径），
  * 不代表连得上 —— 本机有 `DEEPSEEK_API_KEY`、但直连到不了 DuckDuckGo，
- * 于是脚本会开跑、然后报一条「office_search_run 端到端 FAIL」。
+ * 于是脚本会开跑、然后报一条「office_search_dispatch 端到端 FAIL」。
  * 那是**环境**不是回归，红着只会让人以为功能坏了（本轮修的就是这类假红）。
  * 真的查得到网的机器上，这条分支不会触发：拿结果这条路照常走。
  */
@@ -114,9 +114,9 @@ await check('自带取正文能把真实页面收成可读文本，并挑出正�
     console.log('      摘录：' + excerpt.slice(0, 60));
 });
 
-await check('office_search_run 端到端：落盘 + 回清单', async () => {
+await check('office_search_dispatch 端到端：落盘 + 回清单', async () => {
     const tools = buildTools(config, undefined);
-    const tool = tools.find((t) => t.name === 'office_search_run');
+    const tool = tools.find((t) => t.name === 'office_search_dispatch');
     const exec = { agent: { session: { header: { cwd: root } } }, signal: new AbortController().signal };
     const value = await tool.execute({ queries: ['清华大学 形势与政策'], fetchPages: 0 }, exec);
     assert.equal(value.ok, true);

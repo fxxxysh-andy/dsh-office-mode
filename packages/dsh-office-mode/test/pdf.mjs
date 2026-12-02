@@ -105,6 +105,19 @@ await check('pdf：轻量解析能读出页数与元信息（不依赖外部工�
     assert.equal(info.pageSizeCm.height, 29.7);
 });
 
+await check('pdf：大文件只采样头尾，页数与真实字节数仍对', async () => {
+    // 尾部追加 5 MB 注释：整份读会把这段也变成 latin1 字符串；采样只读头尾各 2 MB。
+    const big = join(root, 'big-tail.pdf');
+    writeFileSync(big, Buffer.concat([
+        readFileSync(textPdf),
+        Buffer.from('%' + 'x'.repeat(5 * 1024 * 1024) + '\n', 'latin1'),
+    ]));
+    const info = await pdfInfo(big, env, { cache });
+    assert.equal(info.pages, 2);
+    assert.equal(info.bytes, statSync(big).size, '返回值是文件真实大小，不是采样长度');
+    assert.equal(info.producer, 'office-mode-test');
+});
+
 await check('pdf：图像型（没有字体）被判成没有文本层', async () => {
     const info = await pdfInfo(imagePdf, env, { cache });
     assert.equal(info.pages, 2);

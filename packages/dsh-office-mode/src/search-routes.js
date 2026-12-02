@@ -15,7 +15,7 @@
  *      必须标注「单一来源」。
  *
  * 表本身是数据，不是提示词：office_search_dispatch 从这里生成提纲，
- * office_parse_findings 从这里生成核对清单，两者不会各自漂移。
+ * office_search_dispatch 从这里生成核对清单，两者不会各自漂移。
  *
  * @module dsh-office-mode/search-routes
  */
@@ -26,9 +26,9 @@
  * 第三十轮起子代理不再用宿主的 web_search / advanced_search / platform_search /
  * web_fetch（办公 preset 已不声明 tool-web），改用插件自己的抓取工具：
  *
- *   - office_web_search：抓 DuckDuckGo HTML 结果页解析（免 Key；配了自建 SearXNG
+ *   - web_search：抓 DuckDuckGo HTML 结果页解析（免 Key；配了自建 SearXNG
  *     也会用）。它没有独立的时间窗参数，时间窗写进查询词（最新 / 本月 / 2026-07）；
- *   - office_web_fetch：打开具体页面取正文（撞上 PDF 由 office.pdf 抽文本）。
+ *   - web_fetch：打开具体页面取正文（撞上 PDF 由 office.pdf 抽文本）。
  *
  * 平台渠道的降级：`platform` 渠道原本依赖各平台自己的公开接口（platform_search），
  * 那条工具族已不在子代理工具面里；现在统一用 `site:<域名>` 把搜索限定到平台站点，
@@ -36,23 +36,23 @@
  */
 export const CHANNEL_CALLS = {
     web: {
-        tool: 'office_web_search',
-        shape: 'office_web_search({ queries: ["查询1", "查询2"] })',
+        tool: 'web_search',
+        shape: 'web_search({ queries: ["查询1", "查询2"] })',
         note: '一次可传 1-5 条查询，并发执行后合并结果。',
     },
     timed: {
-        tool: 'office_web_search',
-        shape: 'office_web_search({ queries: ["查询 最新", "查询 本月"] })',
+        tool: 'web_search',
+        shape: 'web_search({ queries: ["查询 最新", "查询 本月"] })',
         note: '抓取通道没有独立的时间窗参数：把时间词写进查询（最新 / 本月 / 2026-07），抓回来的旧文按页面日期自己筛掉。',
     },
     platform: {
-        tool: 'office_web_search',
-        shape: 'office_web_search({ queries: ["site:<平台域名> 查询"] })',
+        tool: 'web_search',
+        shape: 'web_search({ queries: ["site:<平台域名> 查询"] })',
         note: '平台直连接口已收掉：用 site: 限定到平台域名，结果要标注「经搜索引擎间接取得」。',
     },
     fetch: {
-        tool: 'office_web_fetch',
-        shape: 'office_web_fetch({ url: "https://…" })',
+        tool: 'web_fetch',
+        shape: 'web_fetch({ url: "https://…" })',
         note: '取回整页正文，用来核实细节或拿到页面里的具体数据。',
     },
 };
@@ -388,7 +388,7 @@ export function buildBrief(topic, typeId, options = {}) {
             // 每个平台渠道显示它自己的 site: 限定，否则看提纲的人会照着
             // wikipedia 的例子去搜 stackoverflow。
             const site = PLATFORM_SITE_HINTS[channel.platform] ?? channel.platform;
-            lines.push('     怎么调：office_web_search({ queries: ["site:' + site + ' <查询>"] })');
+            lines.push('     怎么调：web_search({ queries: ["site:' + site + ' <查询>"] })');
             for (const query of materializeQueries(channel.queries, clean)) lines.push('     查询：site:' + site + ' ' + query);
             const fallback = materializeQueries(channel.fallbackQueries ?? [], clean);
             if (fallback.length > 0) {
@@ -397,7 +397,7 @@ export function buildBrief(topic, typeId, options = {}) {
             }
         } else if (channel.engine === 'timed') {
             const queries = materializeQueries(channel.queries, clean);
-            lines.push('     怎么调：office_web_search({ queries: ["<下面任一条> 最新", ...] })（时间窗写进查询词，抓回来的旧文按日期筛掉）');
+            lines.push('     怎么调：web_search({ queries: ["<下面任一条> 最新", ...] })（时间窗写进查询词，抓回来的旧文按日期筛掉）');
             for (const query of queries) lines.push('     查询：' + query);
         } else {
             const queries = materializeQueries(channel.queries, clean);

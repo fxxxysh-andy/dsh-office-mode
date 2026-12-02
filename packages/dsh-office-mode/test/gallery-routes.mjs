@@ -75,6 +75,49 @@ function pngOf(width, height, rgb = [10, 20, 30]) {
     ]);
 }
 
+// ── AVIF / HEIC 最小样本（纯字节构造，与 gallery.mjs 同一套形状） ──────────
+function boxOf(type, payload) {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(8 + payload.length, 0);
+    head.write(type, 4, 'ascii');
+    return Buffer.concat([head, payload]);
+}
+
+function fullBoxOf(type, payload) {
+    return boxOf(type, Buffer.concat([Buffer.alloc(4), payload]));
+}
+
+function ispeBoxOf(width, height) {
+    const size = Buffer.alloc(8);
+    size.writeUInt32BE(width, 0);
+    size.writeUInt32BE(height, 4);
+    return fullBoxOf('ispe', size);
+}
+
+/** ISO BMFF：ftyp（major + compatible brands）+ meta > iprp > ipco > ispe。 */
+function isoBmffOf(major, width, height, brands) {
+    const ftyp = boxOf('ftyp', Buffer.concat([
+        Buffer.from(major, 'ascii'),
+        Buffer.alloc(4),
+        Buffer.concat(brands.map((brand) => Buffer.from(brand, 'ascii'))),
+    ]));
+    return Buffer.concat([ftyp, fullBoxOf('meta', boxOf('iprp', boxOf('ipco', ispeBoxOf(width, height))))]);
+}
+
+function avifOf(width, height) {
+    return isoBmffOf('avif', width, height, ['avif', 'mif1', 'miaf']);
+}
+
+/** 最小可嗅探 JPEG（带 SOF0），只用于断言转换产物是 JPEG。 */
+function jpegOf(width, height) {
+    const head = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0, 0, 0, 0, 0x01, 0x01, 0x11, 0x00]);
+    head[7] = (height >> 8) & 0xff;
+    head[8] = height & 0xff;
+    head[9] = (width >> 8) & 0xff;
+    head[10] = width & 0xff;
+    return Buffer.concat([head, Buffer.from([0xff, 0xd9])]);
+}
+
 function mockRequest({ method = 'GET', url = '/', headers = {}, body = null } = {}) {
     const stream = Readable.from(body === null ? [] : [Buffer.from(body)]);
     stream.method = method;
@@ -187,6 +230,94 @@ await check('POST add：base64 上传入库，GET image 原字节返回、HEAD �
     assert.equal(item.statusCode, 200);
     assert.equal(item.json().item.category, '风景');
     assert.deepEqual(item.json().item.manualTags, ['参考']);
+});
+
+await check('POST add：AVIF 入库，GET image 返回 image/avif 与原始字节；没有缩略图就 404', async () => {
+    const avifGallery = makeGallery({
+        root: join(root, 'gallery-avif'),
+        thumbnailer: async () => ({ ok: false, reason: 'Pillow 缩略图失败：cannot identify image file' }),
+        jpegConverter: null,
+    });
+    const avif = avifOf(640, 480);
+    const before = gallery;
+    gallery = avifGallery;
+    try {
+        const added = await post({ action: 'add', data: avif.toString('base64'), name: '测试.avif' });
+        assert.equal(added.statusCode, 200, JSON.stringify(added.json()));
+        assert.equal(added.json().added, true);
+        assert.equal(added.json().item.mediaType, 'image/avif');
+        assert.equal(added.json().item.width, 640);
+        assert.equal(added.json().item.height, 480);
+        const id = added.json().item.id;
+
+        const image = await call({ url: GALLERY_PATH + '?view=image&id=' + id });
+        assert.equal(image.statusCode, 200);
+        assert.equal(image.headers['content-type'], 'image/avif');
+        assert.deepEqual(image.bytes(), avif, 'AVIF 原图字节必须原样返回');
+
+        const head = await call({ method: 'HEAD', url: GALLERY_PATH + '?view=image&id=' + id });
+        assert.equal(head.statusCode, 200);
+        assert.equal(head.headers['content-type'], 'image/avif');
+        assert.equal(head.bytes().length, 0);
+
+        const item = await call({ url: GALLERY_PATH + '?view=item&id=' + id });
+        assert.equal(item.json().item.mediaType, 'image/avif');
+
+        const thumb = await call({ url: GALLERY_PATH + '?view=thumb&id=' + id });
+        assert.equal(thumb.statusCode, 404, 'Pillow 转不了就得说没有缩略图，不能拿原图顶替');
+        assert.match(thumb.json().error, /缩略图/);
+
+        const heic = isoBmffOf('heic', 640, 480, ['mif1', 'heic']);
+        const refused = await post({ action: 'add', data: heic.toString('base64') });
+        assert.equal(refused.statusCode, 400);
+        assert.equal(refused.json().code, 'unsupported');
+        assert.match(refused.json().error, /HEIC/);
+        assert.match(refused.json().error, /Pillow/);
+    } finally {
+        gallery = before;
+    }
+});
+
+await check('POST convert-avif：老 AVIF 迁移成 JPEG，GET image 改回 image/jpeg（第一百二十五轮）', async () => {
+    const legacyRoot = join(root, 'gallery-avif-legacy');
+    const legacy = makeGallery({ root: legacyRoot, jpegConverter: null });
+    const avif = avifOf(320, 200);
+    const added = await legacy.addBytes(avif, { name: '老 AVIF.avif' });
+    assert.equal(added.item.mediaType, 'image/avif');
+    const before = gallery;
+    gallery = makeGallery({
+        root: legacyRoot,
+        jpegConverter: async ({ targetPath }) => {
+            await writeFile(targetPath, jpegOf(3, 2));
+            return { ok: true };
+        },
+    });
+    try {
+        const res = await post({ action: 'convert-avif' });
+        assert.equal(res.statusCode, 200, JSON.stringify(res.json()));
+        assert.equal(res.json().ok, true);
+        const payload = res.json();
+        assert.equal(payload.scanned, 1);
+        assert.equal(payload.converted, 1);
+        assert.equal(payload.failed.length, 0);
+
+        const image = await call({ url: GALLERY_PATH + '?view=image&id=' + added.item.id });
+        assert.equal(image.statusCode, 200);
+        assert.equal(image.headers['content-type'], 'image/jpeg');
+        assert.equal(image.bytes()[0], 0xff, '端点返回的是 JPEG 字节');
+
+        const item = await call({ url: GALLERY_PATH + '?view=item&id=' + added.item.id });
+        assert.equal(item.json().item.mediaType, 'image/jpeg');
+        assert.equal(item.json().item.ext, 'jpeg');
+        assert.equal(item.json().item.convertedFrom, 'image/avif');
+        assert.match(item.json().item.original, /\.jpeg$/);
+
+        const unknown = await post({ action: 'convert-avif-nope' });
+        assert.equal(unknown.statusCode, 400, '未知 action 仍然拒绝，并在文案里列出 convert-avif');
+        assert.match(unknown.json().error, /convert-avif/);
+    } finally {
+        gallery = before;
+    }
 });
 
 await check('GET list / search：按标签过滤与查询', async () => {

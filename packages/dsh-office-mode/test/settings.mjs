@@ -87,10 +87,10 @@ if (z === undefined) {
 
 // ── 工具开关（不依赖 schemastery） ────────────────────────────────────────
 
-await check('默认全开：空配置下八个工具都在', () => {
+await check('默认全开：空配置下四个工具都在', () => {
     const tools = buildTools(resolveConfig({}));
     assert.deepEqual(tools.map((t) => t.name), [
-        'office_help', 'office_run', 'office_memory', 'office_web_search', 'office_web_fetch', 'office_search_run', 'office_search_dispatch', 'office_parse_findings',
+        'office_help', 'office_run', 'office_memory', 'office_search_dispatch',
     ]);
 });
 
@@ -110,7 +110,7 @@ await check('全部关掉时工具面为空，但不报错', () => {
 await check('未知的工具键被忽略，不会让配置失效', () => {
     const tools = buildTools(resolveConfig({ tools: { 未来才有的工具: false, office_run: false } }));
     assert.ok(!tools.some((t) => t.name === 'office_run'));
-    assert.equal(tools.length, 7);
+    assert.equal(tools.length, 3);
 });
 
 await check('非布尔值不会把开关误判成关闭', () => {
@@ -145,6 +145,8 @@ await check('keepCache 可调且默认保留（跨调用复用）', () => {
     assert.equal(resolveConfig({}).keepCache, true);
     assert.equal(resolveConfig({ keepCache: false }).keepCache, false);
     assert.equal(resolveConfig({ keepCache: true }).keepCache, true);
+    // 设置页写的是 documents.keepCache；这一项不生效曾让「清理缓存」开关点了没反应。
+    assert.equal(resolveConfig({ documents: { keepCache: false } }).keepCache, false);
 });
 
 await check('PDF 与缓存的新参数有默认值且能收敛', () => {
@@ -158,6 +160,12 @@ await check('PDF 与缓存的新参数有默认值且能收敛', () => {
     assert.equal(resolveConfig({ cacheTtlMinutes: 0 }).cacheTtlMinutes, 0, '0 = 不按时间清理');
     assert.equal(resolveConfig({ pdfEngine: '不存在' }).pdfEngine, 'auto', '不认识的引擎回落 auto');
     assert.equal(resolveConfig({ pdfEngine: 'pdftoppm' }).pdfEngine, 'pdftoppm');
+    // 设置页的 documents.* 与顶层旧写法一样要进运行期配置。
+    const nested = resolveConfig({ documents: { cacheTtlMinutes: 60, pdfDpi: 200, pdfMaxPages: 8, pdfEngine: 'pdftoppm' } });
+    assert.equal(nested.cacheTtlMinutes, 60);
+    assert.equal(nested.pdfDpi, 200);
+    assert.equal(nested.pdfMaxPages, 8);
+    assert.equal(nested.pdfEngine, 'pdftoppm');
 });
 
 await check('记忆参数可调，且在安全区间内收敛', () => {
@@ -183,7 +191,7 @@ await check('记忆参数可调，且在安全区间内收敛', () => {
 await check('关掉记忆后 office_memory 工具不再注册', () => {
     const tools = buildTools(resolveConfig({ tools: { office_memory: false } }));
     assert.ok(!tools.some((t) => t.name === 'office_memory'));
-    assert.equal(tools.length, 7);
+    assert.equal(tools.length, 3);
 });
 
 await check('文档参数沿用既有默认，不被设置层改坏', () => {
@@ -191,6 +199,35 @@ await check('文档参数沿用既有默认，不被设置层改坏', () => {
     assert.equal(cfg.defaultTheme, 'plain');
     assert.equal(cfg.scriptTimeoutMs, 60000);
     assert.equal(cfg.cacheDir, '.office/runtime/cache');
+});
+
+await check('documents 组真正进入运行期配置（设置页的文档页签不再空转）', () => {
+    const docs = {
+        defaultTheme: 'business',
+        scriptTimeoutMs: 120000,
+        maxScriptChars: 900000,
+        cacheDir: '.my-cache',
+        keepCache: false,
+        cacheTtlMinutes: 30,
+        pdfDpi: 200,
+        pdfMaxPages: 6,
+        pdfEngine: 'pdftoppm',
+        texEngine: 'xelatex',
+        texTimeoutMs: 600000,
+        texTemplateDir: './thuthesis',
+    };
+    const cfg = resolveConfig({ documents: docs });
+    for (const [key, value] of Object.entries(docs)) {
+        assert.equal(cfg[key], value, `documents.${key} 没有进入运行期配置`);
+    }
+    // 顶层旧写法继续可用；同名字段以「用户真改过的 documents 值」为准。
+    assert.equal(resolveConfig({ scriptTimeoutMs: 1234 }).scriptTimeoutMs, 1234);
+    assert.equal(resolveConfig({ scriptTimeoutMs: 1234, documents: { scriptTimeoutMs: 60000 } }).scriptTimeoutMs, 1234,
+        'documents 还是默认值时不该顶掉组合层配置');
+    assert.equal(resolveConfig({ scriptTimeoutMs: 1234, documents: { scriptTimeoutMs: 5000 } }).scriptTimeoutMs, 5000,
+        '设置页真改过的值要覆盖组合层');
+    // 空 cacheDir / texTemplateDir 回落到环境变量或默认，而不是变成空串目录。
+    assert.equal(resolveConfig({ documents: { cacheDir: '  ' } }).cacheDir, '.office/runtime/cache');
 });
 
 // ── schema 形状（需要 schemastery） ───────────────────────────────────────
@@ -220,11 +257,47 @@ await check('schema 覆盖十组：工具 / 守卫 / 记忆 / 检索 / 后台模
     }
 });
 
+await check('schema 的每个叶子字段都被运行期读到（没有点了不生效的设置）', async () => {
+    // 第一百二十八轮：documents 组整组 12 个字段在 schema 里、界面也能改，但
+    // resolveConfig 只读顶层同名字段 —— 用户改完毫无反应，两边还都不报错。
+    // 这里给配置套一层 Proxy，逐次记录 resolveConfig 读过哪些路径，再和 schema
+    // 的叶子清单对账；以后再加这种「只存在设置页里」的字段会当场失败。
+    if (z === undefined) return;
+    const defaults = plain(createOfficeSettings(z)({}));
+    const reads = new Set();
+    const wrap = (value, prefix) => {
+        if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+        return new Proxy(value, {
+            get(target, key, receiver) {
+                if (typeof key === 'string') reads.add(prefix ? `${prefix}.${key}` : key);
+                return wrap(Reflect.get(target, key, receiver), prefix ? `${prefix}.${key}` : key);
+            },
+        });
+    };
+    resolveConfig(wrap(defaults, ''));
+    const leaves = [];
+    const walk = (obj, prefix) => {
+        for (const [key, value] of Object.entries(obj)) {
+            const path = prefix ? `${prefix}.${key}` : key;
+            if (value !== null && typeof value === 'object' && !Array.isArray(value)) walk(value, path);
+            else leaves.push(path);
+        }
+    };
+    walk(defaults, '');
+    const unread = leaves.filter((path) => !reads.has(path));
+    assert.deepEqual(unread, [], `这些设置项没有被 resolveConfig 读取：${unread.join(', ')}`);
+});
+
 await check('schema 默认值与 config.js 的默认一致', async () => {
     if (z === undefined) return;
     const value = plain(createOfficeSettings(z)({}));
     assert.deepEqual(value.tools, DEFAULT_TOOLS);
-    assert.deepEqual(value.memory, resolveConfig({}).memory);
+    // 运行期仍保留 maxCalls:0（读旧配置的兼容位），但它已不是设置项：
+    // 界面不该再给一个「填了也不生效」的数字框。
+    const resolvedMemory = resolveConfig({}).memory;
+    const { maxCalls: _legacyMaxCalls, ...resolvedLlm } = resolvedMemory.llm;
+    assert.deepEqual(value.memory, { ...resolvedMemory, llm: resolvedLlm });
+    assert.equal(Object.hasOwn(value.memory.llm, 'maxCalls'), false, 'maxCalls 已从设置 schema 移除');
     assert.equal(value.search.maxParallel, DEFAULT_SEARCH.maxParallel);
     assert.equal(value.search.resultLimit, DEFAULT_SEARCH.resultLimit);
     assert.equal(value.search.outputDir, DEFAULT_SEARCH.outputDir);
@@ -352,10 +425,15 @@ await check('旧配置残留键（memory.links / quota 旧值）不让 resolveCo
     assert.equal(cfg.memory.quota.relatedPerTurn, 2, '仍被 kb-related 使用的配额保留');
 });
 
-await check('五个 apiKey 字段标成 secret（宿主才会回显掩码而不是明文）', async () => {
+await check('apiKey 字段都标成 secret（宿主才会回显掩码而不是明文）', async () => {
     if (z === undefined) return;
     const served = JSON.stringify(createOfficeSettings(z).toJSON());
-    assert.equal((served.match(/"role":"secret"/g) || []).length, 5, 'ocr / memory.embedding / memory.llm / gallery.vision / gallery.imageEmbedding 的 apiKey 都要 secret');
+    // 五个固定位置的 Key 之外，每条需要 Key 的检索通道各有一个（seam /
+    // searxng / duckduckgo 没有 Key 字段，不计）。
+    const providerKeys = Object.values(DEFAULT_SEARCH.providers)
+        .filter((provider) => Object.hasOwn(provider, 'apiKey')).length;
+    assert.equal((served.match(/"role":"secret"/g) || []).length, 6 + providerKeys,
+        'ocr / embedding / selector / llm / 图库视觉 / 图库向量与每个通道 Key 都要 secret');
     const cfg = resolveConfig({});
     assert.equal(cfg.ocr.apiKey, '', '默认不内置 Key');
     assert.equal(cfg.memory.embedding.apiKey, '');

@@ -24,15 +24,18 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { asText } from './web-errors.js';
-import { chunkIdOf, chunkOverlapFor } from './kb.js';
+import { chunkIdOf, chunkOverlapFor, splitDocument } from './kb.js';
+import { kbPriceFor } from './kb-pricing.js';
 
 /**
  * 提示词/回执协议版本：改了分组语义就要进 docHash（不同切法的块不能共用 id 空间）。
  * 第 2 版（第一百零一轮）：块起点按 `chunkOverlapFor` 向前重叠，块正文与第 1 版不同，
  * 旧进度文件按批数不匹配会被拒续跑 —— 这是有意的，不拿新切法去接旧游标。
  * 第 3 版（第一百一十轮）：单箱分组数受输出 token 预算约束，同一份原文的箱与块边界变了。
+ * 第 4 版（第一百一十四轮）：只切片的档改走「边界窗口」协议（R2），块边界不再由模型自由分组，
+ * 与第 3 版切出的块不可共用 id 空间。
  */
-export const KB_LLM_PROTOCOL_VERSION = 3;
+export const KB_LLM_PROTOCOL_VERSION = 4;
 
 /**
  * 每个分组在 JSON 回复里大约要占多少 token（含 from/to/title/summary 与标点）。
@@ -54,8 +57,11 @@ export const DEFAULT_KB_LLM = {
     timeoutMs: 30_000,
     maxInputChars: 6_000,
     maxOutputTokens: 1_500,
-    maxCallsPerRun: 20,
-    maxCalls: 400,
+    // 0 = 不设上限。旧默认 20 次/轮、400 次/份会把一本 500 批的书拆成 25 次续跑、
+    // 最后直接拒绝入库（识别成本已经花掉了）。上限只留作用户显式配置的可选项。
+    maxCallsPerRun: 0,
+    /** 已取消：恒为 0（不设总预算）。保留键只为兼容旧配置与描述接口。 */
+    maxCalls: 0,
     maxChunkChars: 3_000,
     minChunkChars: 400,
     maxUnitsPerBatch: 60,
@@ -95,8 +101,11 @@ export function normalizeKbLlmConfig(raw = {}) {
         // 区间与设置页 schema 保持一致：设置页能存下的值，运行期不得再悄悄夹一次。
         maxInputChars: pickIn(source.maxInputChars, DEFAULT_KB_LLM.maxInputChars, 1_000, 60_000),
         maxOutputTokens: pickIn(source.maxOutputTokens, DEFAULT_KB_LLM.maxOutputTokens, 200, 8_000),
-        maxCallsPerRun: pickIn(source.maxCallsPerRun, DEFAULT_KB_LLM.maxCallsPerRun, 1, 100),
-        maxCalls: pickIn(source.maxCalls, DEFAULT_KB_LLM.maxCalls, 1, 5_000),
+        maxCallsPerRun: pickIn(source.maxCallsPerRun, DEFAULT_KB_LLM.maxCallsPerRun, 0, 100),
+        // 第一百一十七轮：总调用预算这项超参取消。它按「份」拒绝，而拒绝发生在识别 /
+        // 抽正文之后 —— 大书会把 OCR 的钱白花掉。字段仍收下（旧配置里可能存着 400），
+        // 但运行期恒为 0：不再有「按预算处理不了」这条拒绝路径。
+        maxCalls: 0,
         maxChunkChars: pickIn(source.maxChunkChars, DEFAULT_KB_LLM.maxChunkChars, 500, 10_000),
         minChunkChars: pickIn(source.minChunkChars, DEFAULT_KB_LLM.minChunkChars, 100, 3_000),
         maxUnitsPerBatch: pickIn(source.maxUnitsPerBatch, DEFAULT_KB_LLM.maxUnitsPerBatch, 10, 200),
@@ -184,7 +193,10 @@ export function kbLlmProfile(config) {
         + ':' + cfg.minChunkChars
         + ':' + cfg.maxUnitsPerBatch
         + ':' + cfg.maxOutputTokens
-        + ':' + chunkOverlapFor(cfg.maxChunkChars);
+        + ':' + chunkOverlapFor(cfg.maxChunkChars)
+        // 协议标记（b=边界窗口，g=分组）：同内容同模型，两条协议的块边界不同，
+        // 必须落在不同块 id 空间；否则「关掉摘要再入库」会命中旧档、块对不上。
+        + ':' + (cfg.chunking && !cfg.summary ? 'b' : 'g');
 }
 
 // ── 原文装箱（纯函数，确定性） ──────────────────────────────────────────────
@@ -308,27 +320,567 @@ export function planKbBatches(text, config = {}) {
     return { units, batches };
 }
 
-/** 预估：这份正文要切几箱、几章、大约多少次调用（用户先看数，再决定开不开）。 */
+// ── 预估（第一百一十四轮 R8 + R10：按真实 prompt 组装配额，并给出金额） ────────
+//
+// 旧口径两个硬伤（见 report-token-audit.md §2.2）：
+//   1) 输入只算 chars/1.5 —— 漏掉系统提示、编号、窗口标签，且英文/代码会高估 2.5 倍；
+//   2) 输出写成 calls × maxOutputTokens —— 把「上限」当「消耗」，虚高 3~10 倍。
+// 新口径：输入按真实 prompt 组装（逐箱累加），输出按组数 × 每组经验 token，
+// 再按字符类别加权换算 token（CJK 0.6 / ASCII 0.3 / 空白 0.1 / 其它 0.5）。
+// 价格来自 models.dev（src/kb-pricing.js）；没收录的模型如实说「价格未知」，不猜。
+
+/** 字符类别权重（token/字符）。经验值：DeepSeek 中文约 0.6、英文约 0.3。 */
+const TOKEN_WEIGHT_CJK = 0.6;
+const TOKEN_WEIGHT_ASCII = 0.3;
+const TOKEN_WEIGHT_SPACE = 0.1;
+const TOKEN_WEIGHT_OTHER = 0.5;
+
+function isCjkCode(code) {
+    return (code >= 0x3000 && code <= 0x303f)     // CJK 标点
+        || (code >= 0x3040 && code <= 0x30ff)     // 假名
+        || (code >= 0x3400 && code <= 0x9fff)     // 汉字
+        || (code >= 0xac00 && code <= 0xd7af)     // 谚文
+        || (code >= 0xf900 && code <= 0xfaff)     // 兼容汉字
+        || (code >= 0xff00 && code <= 0xffef);    // 全角
+}
+
+/**
+ * 字符 → token 的分类加权估算（不引分词器，零依赖）。
+ * 只用于预估与预算判断；真实计费与 provider 的分词器仍有几个百分点差异。
+ */
+export function estimateKbLlmTokens(text) {
+    const value = typeof text === 'string' ? text : '';
+    let sum = 0;
+    for (const ch of value) {
+        const code = ch.codePointAt(0);
+        if (code <= 0x20) sum += TOKEN_WEIGHT_SPACE;
+        else if (code < 0x80) sum += TOKEN_WEIGHT_ASCII;
+        else if (isCjkCode(code)) sum += TOKEN_WEIGHT_CJK;
+        else sum += TOKEN_WEIGHT_OTHER;
+    }
+    return Math.ceil(sum);
+}
+
+/**
+ * 把「token 估算 + 模型价格」换成金额（USD）。
+ * @param {{model?:string, provider?:string, inputTokens?:number, outputTokens?:number,
+ *   cachedInputTokens?:number, outputUpperTokens?:number}} input
+ */
+export function kbLlmCostOf({ model = '', provider = '', inputTokens = 0, outputTokens = 0, cachedInputTokens = 0, outputUpperTokens = null } = {}) {
+    const price = kbPriceFor(model, { provider, inputTokens });
+    if (price === null) {
+        return {
+            known: false, currency: 'USD', model: String(model ?? ''), provider: String(provider ?? ''),
+            reason: 'models.dev 的价格表没收录这个模型，金额未知（token 估算仍然有效）。',
+        };
+    }
+    const per = 1_000_000;
+    const input = Math.max(0, Math.round(inputTokens));
+    const cached = Math.max(0, Math.min(input, Math.round(cachedInputTokens)));
+    const output = Math.max(0, Math.round(outputTokens));
+    const upper = Math.max(output, Math.round(outputUpperTokens === null ? output : outputUpperTokens));
+    const cachePrice = Number.isFinite(price.cacheRead) ? price.cacheRead : price.input;
+    const inputUSD = ((input - cached) * price.input + cached * cachePrice) / per;
+    const outputUSD = output * price.output / per;
+    const upperUSD = inputUSD + upper * price.output / per;
+    const inputFullUSD = input * price.input / per;
+    const savingsUSD = Math.max(0, inputFullUSD - inputUSD);
+    return {
+        known: true,
+        currency: 'USD',
+        model: price.model,
+        provider: price.provider,
+        inputPerMTokens: price.input,
+        outputPerMTokens: price.output,
+        cacheReadPerMTokens: Number.isFinite(price.cacheRead) ? price.cacheRead : null,
+        estimated: price.estimated === true,
+        basis: price.basis || '',
+        tiered: price.tiered === true,
+        inputUSD: Number(inputUSD.toFixed(6)),
+        outputUSD: Number(outputUSD.toFixed(6)),
+        totalUSD: Number((inputUSD + outputUSD).toFixed(6)),
+        upperUSD: Number(upperUSD.toFixed(6)),
+        cachedInputTokens: cached,
+        savingsUSD: Number(savingsUSD.toFixed(6)),
+        savingsPercent: inputFullUSD > 0 ? Number(((savingsUSD / inputFullUSD) * 100).toFixed(1)) : 0,
+    };
+}
+
+/** 预估：这份正文要切几箱、几章、几次调用、多少 token、多少钱（不调用模型）。 */
 export function estimateKbLlmJob(text, config = {}) {
     const cfg = normalizeKbLlmConfig(config);
-    const { units, batches } = planKbBatches(text, cfg);
-    const chars = typeof text === 'string' ? text.length : 0;
+    const source = typeof text === 'string' ? text : '';
+    const chars = source.length;
+    const strategy = kbLlmStrategyOf(cfg);
+    const summary = cfg.summary === true;
+    const costOf = (inputTokens, outputTokens, cachedInputTokens, outputUpperTokens) => kbLlmCostOf({
+        model: cfg.model, provider: cfg.provider, inputTokens, outputTokens, cachedInputTokens, outputUpperTokens,
+    });
+    if (strategy === 'boundary') {
+        const plan = planBoundaryBatches(source, cfg);
+        const calls = plan.batches.length;
+        let promptChars = 0;
+        let promptTokens = 0;
+        for (const batch of plan.batches) {
+            const prompt = buildKbBoundaryPrompt({ windows: batch.windows, total: plan.windows.length });
+            promptChars += prompt.length;
+            promptTokens += estimateKbLlmTokens(prompt);
+        }
+        const systemTokens = estimateKbLlmTokens(buildKbBoundarySystemPrompt());
+        const inputTokens = promptTokens + systemTokens * calls;
+        // 输出：每个边界 1 个字母（约 1 token）+ 每箱 JSON 外壳（约 16 token）。
+        const outputTokens = Math.ceil(plan.windows.length * 1.2 + calls * 16);
+        const cachedInputTokens = systemTokens * calls;
+        return {
+            strategy,
+            chars,
+            units: plan.windows.length + 1,
+            windows: plan.windows.length,
+            baseChunks: plan.base.length,
+            baseChars: plan.baseChars,
+            chapters: new Set(plan.base.map((chunk) => chunk.outline ?? '')).size,
+            batches: calls,
+            calls,
+            inputCharsPerCall: cfg.maxInputChars,
+            unitsPerBatch: KB_BOUNDARY_WINDOWS_PER_BATCH,
+            maxOutputTokens: cfg.maxOutputTokens,
+            maxCalls: cfg.maxCalls,
+            overBudget: cfg.maxCalls > 0 && calls > cfg.maxCalls,
+            systemTokens,
+            promptChars,
+            estimatedInputTokens: inputTokens,
+            estimatedOutputTokens: outputTokens,
+            estimatedOutputTokensUpper: outputTokens,
+            cache: {
+                cachedInputTokens,
+                sharePercent: inputTokens > 0 ? Number(((cachedInputTokens / inputTokens) * 100).toFixed(1)) : 0,
+            },
+            price: costOf(inputTokens, outputTokens, cachedInputTokens, outputTokens),
+        };
+    }
+    const { units, batches } = planKbBatches(source, cfg);
     const calls = batches.length;
+    const systemTokens = estimateKbLlmTokens(buildKbLlmSystemPrompt({ summary }));
+    let promptChars = 0;
+    let promptTokens = 0;
+    for (const batch of batches) {
+        const first = units[batch.from];
+        const last = units[batch.to];
+        const slice = first !== undefined && last !== undefined ? source.slice(first.start, last.end) : '';
+        // 编号行（每小节 8 字符）+ 末尾的范围/上限说明（约 120 字符）。
+        promptChars += slice.length + batch.units.length * 8 + 120;
+        promptTokens += estimateKbLlmTokens(slice) + batch.units.length * 3 + 60;
+    }
+    const inputTokens = promptTokens + systemTokens * calls;
+    // 输出：一组平均跨 2 个小节（实测 10 万字约 50~60 组）；摘要 110 token/组，
+    // 只切片 45 token/组（R1 之后不再写摘要）。
+    const perGroupTokens = summary ? 110 : 45;
+    const groups = Math.max(1, Math.ceil(units.length / 2));
+    const outputTokens = Math.ceil(groups * perGroupTokens + calls * 12);
+    const outputUpperTokens = Math.ceil(units.length * perGroupTokens + calls * 16);
+    const cachedInputTokens = systemTokens * calls;
     return {
+        strategy,
         chars,
         units: units.length,
         chapters: new Set(units.map((unit) => unit.chapter)).size,
-        batches: batches.length,
+        batches: calls,
         calls,
         inputCharsPerCall: cfg.maxInputChars,
         unitsPerBatch: kbLlmBatchLimit(cfg),
         maxOutputTokens: cfg.maxOutputTokens,
         maxCalls: cfg.maxCalls,
-        overBudget: calls > cfg.maxCalls,
-        // 中文按 ~1.5 字符/token 粗估；只用于让用户有量级概念，不保证精确。
-        estimatedInputTokens: Math.ceil(chars / 1.5),
-        estimatedOutputTokens: calls * cfg.maxOutputTokens,
+        overBudget: cfg.maxCalls > 0 && calls > cfg.maxCalls,
+        systemTokens,
+        promptChars,
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: outputTokens,
+        estimatedOutputTokensUpper: outputUpperTokens,
+        cache: {
+            cachedInputTokens,
+            sharePercent: inputTokens > 0 ? Number(((cachedInputTokens / inputTokens) * 100).toFixed(1)) : 0,
+        },
+        price: costOf(inputTokens, outputTokens, cachedInputTokens, outputUpperTokens),
     };
+}
+
+
+// ── R2（第一百一十四轮）：只切片的「边界窗口」协议 ───────────────────────────
+//
+// 只勾「模型切片」时，模型的任务从「自由分组 + 写摘要」变成「每个确定性块边界
+// 该不该挪一挪」：模型只看边界两侧各 150 字，只回 A/B/C/M 四个字母。
+// 为什么这样省：整篇正文不再进模型（10 万字 → 约 1 万字符的窗口），输出从每组
+// 110~180 token 降到每个边界 1 个字母。块的正文仍由本模块按 span 从原文切出来，
+// 模型**改不了原文**，所以「返回内容无误」是结构上保证的（span 可回溯 + 覆盖检查）。
+
+/** 边界窗口两侧各取多少字符（正文）。 */
+export const KB_BOUNDARY_WINDOW_CHARS = 150;
+/** 一个边界窗口的固定开销（编号行、标题路径、标签）。 */
+const KB_BOUNDARY_WINDOW_OVERHEAD = 48;
+/** 单箱最多问多少个边界：choices 每个只占 1 个字符，40 个远小于输出预算。 */
+const KB_BOUNDARY_WINDOWS_PER_BATCH = 40;
+/**
+ * 边界两侧的句末都在这个距离以内时，A/C 挪动不到几个字，问模型没有意义：
+ * 直接按 B（保持原边界），省掉一个窗口的输入与一个字母的输出。
+ */
+const KB_BOUNDARY_SNAP_MIN_CHARS = 8;
+/** 窗口大小的下限：块很小时也跟着缩小窗口，别让窗口比正文还长。 */
+const KB_BOUNDARY_WINDOW_MIN_CHARS = 48;
+/** 句子结束符：把边界挪到句末用（不含逗号 —— 断在逗号上会把一句话切成两半）。 */
+const BOUNDARY_SENTENCE_END = /[。！？!?；;]/;
+
+/**
+ * 这次模型切片走哪条协议：只切片（summary=false）走边界窗口，切片 + 摘要仍走
+ * 原来的分组协议（摘要本来就要求模型读正文，同一次请求里顺手分组最省）。
+ */
+export function kbLlmStrategyOf(config = {}) {
+    const cfg = normalizeKbLlmConfig(config);
+    return cfg.chunking && !cfg.summary ? 'boundary' : 'groups';
+}
+
+/** 边界左边最近的句末（返回切点 = 标点之后）；没有就 null（保持原边界）。 */
+function sentenceEndBefore(text, cut, window) {
+    const floor = Math.max(0, cut - window);
+    for (let at = cut - 1; at >= floor; at -= 1) {
+        if (BOUNDARY_SENTENCE_END.test(text.slice(at, at + 1))) return at + 1;
+    }
+    return null;
+}
+
+/** 边界右边最近的句末；没有就 null。 */
+function sentenceEndAfter(text, cut, window) {
+    const ceil = Math.min(text.length, cut + window);
+    for (let at = cut; at < ceil; at += 1) {
+        if (BOUNDARY_SENTENCE_END.test(text.slice(at, at + 1))) return at + 1;
+    }
+    return null;
+}
+
+/**
+ * 用确定性切块（splitDocument，免费）得到 base 块与块间边界，再把每个边界包成
+ * 一个窗口（上一块尾 150 字 + 下一块头 150 字 + 标题路径），最后按 maxInputChars 装箱。
+ */
+export function planBoundaryBatches(text, config = {}) {
+    const cfg = normalizeKbLlmConfig(config);
+    const source = typeof text === 'string' ? text : '';
+    // base 块按 maxChunkChars 切：边界就是「目标块大小」的位置，模型只做微调。
+    const baseChars = Math.max(200, Math.min(cfg.maxChunkChars, 8_000));
+    const base = splitDocument(source, { chunkChars: baseChars, overlap: 0 });
+    // 窗口跟着块大小走（第一百一十五轮）：maxChunkChars=1200 时仍是 150 字；
+    // 把块调到 400 字时窗口自动缩到约 60 字，不然「看两侧 150 字」比块本身还大。
+    const windowChars = Math.max(KB_BOUNDARY_WINDOW_MIN_CHARS, Math.min(
+        KB_BOUNDARY_WINDOW_CHARS,
+        Math.round(baseChars * 0.15),
+    ));
+    const windows = [];
+    const boundaries = [];
+    let skipped = 0;
+    for (let at = 1; at < base.length; at += 1) {
+        // 结构边界（两块落在不同的标题路径下）不问模型：标题本身就是确定的语义
+        // 断点，挪它只会把标题切进上一块 —— 问也是白问。这一条也是成本闸：
+        // 按章切碎的文档（每章 < maxChunkChars）直接 0 次调用。
+        if ((base[at].outline ?? '') !== (base[at - 1].outline ?? '')) {
+            skipped += 1;
+            boundaries.push({ cut: base[at].span.start, windowIndex: null });
+            continue;
+        }
+        const cut = base[at].span.start;
+        // 句末为空（这一段里没有句号问号）时 A/C 无处可去，但窗口仍然照问：
+        // 预估值、窗口数与确定性块数保持一一对应（回执里的「N 个窗口」才对得上）。
+        const altPrev = sentenceEndBefore(source, cut, windowChars);
+        const altNext = sentenceEndAfter(source, cut, windowChars);
+        const tail = source.slice(Math.max(0, cut - windowChars), cut);
+        const head = source.slice(cut, Math.min(source.length, cut + windowChars));
+        boundaries.push({ cut, windowIndex: windows.length });
+        windows.push({
+            index: windows.length,
+            cut,
+            tail,
+            head,
+            outline: base[at].outline ?? '',
+            altPrev,
+            altNext,
+            chars: tail.length + head.length + KB_BOUNDARY_WINDOW_OVERHEAD,
+        });
+    }
+    const batches = [];
+    let current = null;
+    for (const win of windows) {
+        if (current === null
+            || current.chars + win.chars > cfg.maxInputChars
+            || current.windows.length >= KB_BOUNDARY_WINDOWS_PER_BATCH) {
+            current = { index: batches.length, windows: [], chars: 0 };
+            batches.push(current);
+        }
+        current.windows.push(win);
+        current.chars += win.chars;
+    }
+    return { strategy: 'boundary', baseChars, windowChars, base, windows, batches, skipped, boundaries };
+}
+
+/**
+ * 边界协议的系统提示：**逐字节恒定**，不随本箱窗口数变化（前缀缓存才命中）。
+ * 与分组协议分开一个常量，是因为两者的输出形状不同，混用会让模型答错格式。
+ */
+const BOUNDARY_SYSTEM_PROMPT = [
+    '你是文本边界检查助手：判断已有的块边界该不该动。',
+    '每个窗口给出「上一块结尾」和「下一块开头」，中间的接缝就是当前边界。',
+    '每个窗口只做一个选择：A=边界前移到最近的句末；B=保持原样；C=边界后移到最近的句末。',
+    '只输出 {"choices":"..."}：choices 的长度必须等于窗口数，按窗口顺序逐字写 A/B/C，不要解释，不要加别的字段。',
+].join('\n');
+
+/** 边界协议的系统提示（导出给测试与回执用）。 */
+export function buildKbBoundarySystemPrompt() {
+    return BOUNDARY_SYSTEM_PROMPT;
+}
+
+/** 窗口正文压成一行：窗口里只用于判断，不需要保留原始换行（也不会被落库）。 */
+function flattenForPrompt(text) {
+    return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/** 一箱边界的 user 提示：编号 + 标题路径 + 两侧正文（接缝用 ⟦边界⟧ 标出）。 */
+export function buildKbBoundaryPrompt({ windows = [], total = null } = {}) {
+    const list = Array.isArray(windows) ? windows : [];
+    const lines = ['边界窗口（共 ' + (total === null ? list.length : total) + ' 个，这一箱是其中 ' + list.length + ' 个）：'];
+    for (const win of list) {
+        const outline = flattenForPrompt(win.outline);
+        lines.push('[' + win.index + ']' + (outline === '' ? '' : ' 标题：' + outline));
+        lines.push('上文：' + flattenForPrompt(win.tail) + '⟦边界⟧' + flattenForPrompt(win.head));
+    }
+    lines.push('只回 {"choices":"…"}，长度 = ' + list.length + '。');
+    return lines.join('\n');
+}
+
+/**
+ * 解析边界回复：只接受 A/B/C/M 组成的定长字符串（允许 JSON 数组或空白分隔）。
+ * 坏输出返回 null —— 调用方保持原边界（B），绝不猜。
+ */
+export function parseBoundaryChoices(raw, count) {
+    const n = Math.max(0, Math.trunc(Number(count) || 0));
+    if (n === 0) return [];
+    const parsed = parseJsonLoose(raw);
+    if (parsed === null || typeof parsed !== 'object') return null;
+    const value = parsed.choices ?? parsed.choice ?? parsed.result ?? parsed.answers;
+    let joined = '';
+    if (typeof value === 'string') joined = value;
+    else if (Array.isArray(value)) joined = value.map((item) => String(item ?? '')).join('');
+    if (joined === '') return null;
+    const cleaned = joined.replace(/[\s,，、|/]+/g, '').toUpperCase();
+    if (cleaned.length !== n || !/^[ABC]+$/.test(cleaned)) return null;
+    return cleaned.split('');
+}
+
+/** 把「太短」的块并进邻居、把「太长」的块按 base 边界拆开；返回连续的 span 列表。 */
+function normalizeBoundarySpans(source, spans, base, { minChars, maxChars, splitMaxChars = maxChars }) {
+    let list = spans.filter((span) => span.end > span.start).map((span) => ({ start: span.start, end: span.end }));
+    for (let index = 0; index < list.length; index += 1) {
+        if (list[index].end - list[index].start >= minChars) continue;
+        if (index + 1 < list.length && list[index + 1].end - list[index].start <= maxChars) {
+            list[index + 1] = { start: list[index].start, end: list[index + 1].end };
+            list.splice(index, 1);
+            index -= 1;
+            continue;
+        }
+        if (index > 0 && list[index].end - list[index - 1].start <= maxChars) {
+            list[index - 1] = { start: list[index - 1].start, end: list[index].end };
+            list.splice(index, 1);
+            index -= 1;
+        }
+    }
+    const out = [];
+    const starts = base.map((chunk) => chunk.span.start);
+    for (const span of list) {
+        let from = span.start;
+        while (span.end - from > splitMaxChars) {
+            const limit = from + splitMaxChars;
+            let pick = -1;
+            for (const start of starts) {
+                if (start > from + minChars && start <= limit) pick = start;
+            }
+            if (pick < 0) break;
+            out.push({ start: from, end: pick });
+            from = pick;
+        }
+        out.push({ start: from, end: span.end });
+    }
+    return out.filter((span) => span.end > span.start);
+}
+
+/**
+ * 按 choices 生成块：正文一律 source.slice(span)，模型只决定边界。
+ * @param {string} text 原文
+ * @param {object} plan planBoundaryBatches 的返回值
+ * @param {string[]} decisions 每个边界的 A/B/C/M
+ * @param {object} config 运行期配置（maxChunkChars / minChunkChars 用于收口）
+ */
+export function boundaryChunksOf(text, plan, decisions, config = {}) {
+    const cfg = normalizeKbLlmConfig(config);
+    const source = typeof text === 'string' ? text : '';
+    const windows = Array.isArray(plan?.windows) ? plan.windows : [];
+    const picks = Array.isArray(decisions) ? decisions : [];
+    const maxChars = cfg.maxChunkChars;
+    const minChars = Math.min(cfg.minChunkChars, Math.max(120, Math.floor(cfg.maxChunkChars / 4)));
+    // 遍历**所有**确定性边界：被跳过的结构边界按 B 处理，问过的按 choices 处理。
+    // 这样「0 个窗口」时也能得到确定性切块，而不是把整篇并成一块。
+    const boundaries = Array.isArray(plan?.boundaries)
+        ? plan.boundaries
+        : windows.map((win) => ({ cut: win.cut, windowIndex: win.index }));
+    const byIndex = new Map(windows.map((win) => [win.index, win]));
+    const cuts = [];
+    let last = 0;
+    for (const boundary of boundaries) {
+        const win = boundary.windowIndex === null ? null : byIndex.get(boundary.windowIndex);
+        const choice = win === null || win === undefined ? 'B' : (['A', 'B', 'C'].includes(picks[boundary.windowIndex]) ? picks[boundary.windowIndex] : 'B');
+        let target = boundary.cut;
+        if (win !== null && win !== undefined) {
+            if (choice === 'A' && Number.isFinite(win.altPrev) && win.altPrev > last) target = win.altPrev;
+            else if (choice === 'C' && Number.isFinite(win.altNext) && win.altNext > last) target = win.altNext;
+            // A 把边界左移后不能只剩一个碎块：那会在收口时又被并回去，白问一次。
+            if (target !== boundary.cut && target - last < minChars) target = boundary.cut;
+        }
+        if (target > boundary.cut && target - last > maxChars + KB_BOUNDARY_WINDOW_CHARS * 4) {
+            // C 本来就是「往后挪到一个句末」，挪动量不超过一个窗口（150 字）；确定性块本身
+            // 也可能比 maxChunkChars 多几十字（splitDocument 按整段收口）。只有明显失控
+            // （超过上限 + 4 个窗口）才放弃这次右移，绝不向左 snap —— 那会把 C 变成缩块，
+            // 与模型想表达的意思相反。
+            target = boundary.cut;
+        }
+        if (target <= last) continue;
+        if (source.slice(last, target).trim() === '') continue;
+        cuts.push(target);
+        last = target;
+    }
+    const rawSpans = [];
+    let from = 0;
+    for (const cut of cuts) { rawSpans.push({ start: from, end: cut }); from = cut; }
+    rawSpans.push({ start: from, end: source.length });
+    const base = Array.isArray(plan?.base) ? plan.base : [];
+    // 合并仍按 maxChars（不能让正常短块被并吞）；拆块的上限放宽：A/C 各最多挪一个窗口，
+    // 确定性块本身也可能略超 maxChunkChars，用 maxChars 硬切会把「只挪边界」变成「增删块」。
+    // 真失控（> 上限 + 4 个窗口）才拆。
+    const spans = normalizeBoundarySpans(source, rawSpans, base, {
+        minChars,
+        maxChars,
+        splitMaxChars: maxChars + KB_BOUNDARY_WINDOW_CHARS * 4,
+    });
+    const outlineAt = (offset) => {
+        let found = '';
+        for (const chunk of base) {
+            if (chunk.span.start <= offset) found = chunk.outline ?? '';
+            else break;
+        }
+        return found;
+    };
+    const chunks = [];
+    for (const span of spans) {
+        // 与 splitDocument 同一口径：span 两端不留空白（正文逐字相等仍成立）。
+        let from = span.start;
+        let to = span.end;
+        while (from < to && /\s/.test(source[from])) from += 1;
+        while (to > from && /\s/.test(source[to - 1])) to -= 1;
+        const body = source.slice(from, to);
+        if (body === '') continue;
+        chunks.push({ n: chunks.length + 1, text: body, span: { start: from, end: to }, outline: outlineAt(from) });
+    }
+    return chunks;
+}
+
+/**
+ * 边界协议的整轮任务：逐箱问「边界怎么动」，最后一次性落块。
+ * 状态形状与分组协议一致（batches/cursor/chunks/summaries/segments/calls…），
+ * 所以 memory.js 的暂停 / 续跑 / 回执逻辑不用分叉。
+ */
+export async function runKbLlmBoundaryJob({ text = '', config = {}, generate = null, state = null, runLimit = null, docHash = '', onProgress = null } = {}) {
+    const cfg = normalizeKbLlmConfig(config);
+    const source = typeof text === 'string' ? text : '';
+    const report = typeof onProgress === 'function' ? onProgress : () => {};
+    const plan = planBoundaryBatches(source, cfg);
+    const estimate = estimateKbLlmJob(source, cfg);
+    const base = { strategy: 'boundary', calls: 0, degraded: 0, truncated: 0, retried: 0, errors: [], doneBatches: 0, estimate };
+    if (cfg.mode === 'off') {
+        return { ...base, status: 'off', chunks: [], summaries: [], segments: [], state: null, reason: '模型切片未启用（默认关闭，本地确定性切块照常工作）。' };
+    }
+    if (typeof generate !== 'function') {
+        return { ...base, status: 'disabled', chunks: [], summaries: [], segments: [], state: null, reason: '没有可用的模型通道。' };
+    }
+    const total = plan.batches.length;
+    // 短文档没有块间边界：不调用模型，直接按确定性切块落库（0 次调用是真实成本）。
+    if (total === 0) {
+        const chunks = boundaryChunksOf(source, plan, [], cfg);
+        const nextState = {
+            version: KB_LLM_PROTOCOL_VERSION, strategy: 'boundary', batches: 0, cursor: 0,
+            decisions: [], chunks, summaries: [], segments: [],
+            calls: 0, degraded: 0, truncated: 0, retried: 0, errors: [], done: true,
+        };
+        report({ phase: 'model', doneBatches: 0, totalBatches: 0, calls: 0, degraded: 0 });
+        return { ...base, status: 'done', chunks, summaries: [], segments: [], state: nextState, reason: '' };
+    }
+    let st = state !== null && state !== undefined && typeof state === 'object' ? state : null;
+    if (st === null) {
+        st = {
+            version: KB_LLM_PROTOCOL_VERSION, strategy: 'boundary', batches: total, cursor: 0,
+            decisions: plan.windows.map(() => 'B'), calls: 0, degraded: 0, truncated: 0, retried: 0, errors: [], done: false,
+        };
+    } else if (st.version !== KB_LLM_PROTOCOL_VERSION
+        || st.strategy !== 'boundary'
+        || st.batches !== total
+        || !Array.isArray(st.decisions)
+        || st.decisions.length !== plan.windows.length) {
+        return {
+            ...base, status: 'disabled', chunks: [], summaries: [], segments: [], state: null,
+            reason: '上次的进度与这次的分批不一致（切块协议或参数变了），不能续跑；这次没有调用模型。',
+        };
+    }
+    let cursor = Math.max(0, Math.min(total, Math.trunc(Number(st.cursor) || 0)));
+    const decisions = st.decisions.slice();
+    const errors = Array.isArray(st.errors) ? st.errors.slice(0, 5) : [];
+    let calls = 0;
+    let degraded = 0;
+    const limit = runLimit !== null && Number.isFinite(runLimit) && runLimit > 0
+        ? Math.trunc(runLimit)
+        : (cfg.maxCallsPerRun > 0 ? cfg.maxCallsPerRun : Infinity);
+    let stop = '';
+    while (cursor < total) {
+        if (calls >= limit) { stop = 'paused'; break; }
+        if (cfg.maxCalls > 0 && (Number(st.calls) || 0) + calls >= cfg.maxCalls) { stop = 'budget'; break; }
+        const batch = plan.batches[cursor];
+        const reply = await callWithDeadline(generate, {
+            system: buildKbBoundarySystemPrompt(),
+            prompt: buildKbBoundaryPrompt({ windows: batch.windows, total: plan.windows.length }),
+            maxTokens: Math.min(cfg.maxOutputTokens, 512),
+            timeoutMs: cfg.timeoutMs,
+        });
+        calls += 1;
+        if (reply === null || reply.ok === false) {
+            if (errors.length < 5) errors.push(String(reply?.error ?? '模型调用失败'));
+        } else {
+            const choices = parseBoundaryChoices(reply.text, batch.windows.length);
+            if (choices === null) {
+                degraded += 1;
+                if (errors.length < 5) errors.push('第 ' + (cursor + 1) + ' 箱的 choices 无法解析（长度或字符不合法），这一箱保持原边界。');
+            } else {
+                for (let at = 0; at < batch.windows.length; at += 1) decisions[batch.windows[at].index] = choices[at];
+            }
+        }
+        cursor += 1;
+        report({ phase: 'model', doneBatches: cursor, totalBatches: total, calls, degraded });
+    }
+    const status = cursor >= total ? 'done' : (stop === '' ? 'paused' : stop);
+    const chunks = boundaryChunksOf(source, plan, decisions, cfg);
+    const nextState = {
+        version: KB_LLM_PROTOCOL_VERSION, strategy: 'boundary', batches: total, cursor,
+        decisions, chunks, summaries: [], segments: [],
+        calls: (Number(st.calls) || 0) + calls,
+        degraded: (Number(st.degraded) || 0) + degraded,
+        truncated: 0, retried: 0, errors, done: status === 'done',
+    };
+    const reason = status === 'done'
+        ? ''
+        : status === 'budget'
+            ? '已达到总调用上限 ' + cfg.maxCalls + ' 次，任务停在 ' + cursor + '/' + total + ' 批；已完成的边界可以先不落库，续跑从下一批开始。'
+            : '本轮跑完 ' + cursor + '/' + total + ' 批（单轮上限 ' + limit + ' 次），可续跑。';
+    return { ...base, status, chunks, summaries: [], segments: [], calls, degraded, errors, state: nextState, doneBatches: cursor, reason };
 }
 
 // ── 模型输出 → 分组（严格校验；坏输出只降级，不猜） ────────────────────────
@@ -446,30 +998,60 @@ function chunksFromGroups(source, units, groups, { startN, maxChunkChars }) {
 
 // ── 请求构造与执行 ─────────────────────────────────────────────────────────
 
-const SYSTEM_PROMPT = [
-    '你是文本结构分析助手。只输出 JSON，不要输出解释、不要复述原文。',
-    '你的任务是把用户给出的原文小节分成若干语义连续的片段，并为每段写一个短标题和 1~3 句摘要。',
-    '硬规则：',
-    '1. 只能用给出的 [编号] 分组；from/to 是编号（含两端），必须从 0 开始、连续、不重叠、覆盖全部编号；',
-    '2. 不得改写、补写、翻译或省略原文内容；摘要只写「这一段讲了什么」，不是原文摘抄；',
-    '3. 每段目标长度 400~2500 字，太短就合并，太长就拆开；',
-    '4. 只输出 {"groups":[{"from":0,"to":1,"title":"...","summary":"..."}]} 这一种形状。',
-    '5. 本箱最多 {maxGroups} 个分组；编号更多时把相邻编号合并成更少的组，每组摘要不超过 120 字。',
-].join('\n');
-
-/** 把本箱允许的分组数写进系统提示（输出预算与装箱上限是同一个数）。 */
-export function buildKbLlmSystemPrompt(maxGroups) {
-    const cap = Math.max(1, Math.trunc(Number(maxGroups) || 1));
-    return SYSTEM_PROMPT.replace('{maxGroups}', String(cap));
+/**
+ * 系统提示按「要不要摘要」分成两种固定文本，**不含任何每箱参数**。
+ *
+ * 为什么把「本箱最多 N 组」从这里挪走（第一百一十三轮 R6）：系统提示是整轮
+ * 唯一能被上游前缀缓存复用的部分，一旦写进随箱变化的数字，每箱的首 token
+ * 就都落不到缓存上。现在它只随用途（切片 / 切片+摘要）变化，同一轮里逐字节
+ * 稳定；每箱的上限与摘要长度写在用户消息末尾。
+ */
+function systemPromptFor(summary) {
+    const task = summary
+        ? '你的任务是把用户给出的原文小节分成若干语义连续的片段，并为每段写一个短标题和 1~3 句摘要。'
+        : '你的任务是把用户给出的原文小节分成若干语义连续的片段，并为每段写一个短标题。这一轮不需要摘要。';
+    const rule2 = summary
+        ? '2. 不得改写、补写、翻译或省略原文内容；摘要只写「这一段讲了什么」，不是原文摘抄；'
+        : '2. 不得改写、补写、翻译或省略原文内容；标题只写「这一段讲了什么」，不是原文摘抄；';
+    const shape = summary
+        ? '{"groups":[{"from":0,"to":1,"title":"...","summary":"..."}]}'
+        : '{"groups":[{"from":0,"to":1,"title":"..."}]}';
+    return [
+        '你是文本结构分析助手。只输出 JSON，不要输出解释、不要复述原文。',
+        task,
+        '硬规则：',
+        '1. 只能用给出的 [编号] 分组；from/to 是编号（含两端），必须从 0 开始、连续、不重叠、覆盖全部编号；',
+        rule2,
+        '3. 每段目标长度 400~2500 字，太短就合并，太长就拆开；',
+        '4. 只输出 ' + shape + ' 这一种形状。',
+    ].join('\n');
 }
 
-export function buildKbLlmPrompt({ units, source }) {
+/**
+ * @param {{ summary?: boolean }} [options] summary=false 时不要求摘要（切片档默认）
+ * @returns {string} 本轮固定的系统提示（同配置下逐字节一致，便于前缀缓存）
+ */
+export function buildKbLlmSystemPrompt(options = {}) {
+    const summary = !(options !== null && typeof options === 'object' && options.summary === false);
+    return systemPromptFor(summary);
+}
+
+/**
+ * 用户消息：原文小节 + 末尾的每箱约束。
+ * 约束放在末尾而不是开头：开头越早出现差异，可缓存的前缀就越短。
+ */
+export function buildKbLlmPrompt({ units, source, maxGroups = null, summary = true }) {
     const lines = ['原文小节：'];
     for (const unit of units) {
         const body = source.slice(unit.start, unit.end);
         const label = unit.heading === true ? '[标题] ' : '';
         lines.push('[' + unit.index + '] ' + label + body);
     }
+    const asked = Math.max(1, Math.trunc(Number(maxGroups) || 0) || units.length);
+    const cap = Math.max(1, Math.min(asked, units.length));
+    lines.push('');
+    lines.push('以上共 ' + units.length + ' 个编号：最多分成 ' + cap + ' 组；编号更多时把相邻编号合并成更少的组'
+        + (summary ? '，每组摘要不超过 120 字。' : '，不需要写摘要。'));
     return lines.join('\n');
 }
 
@@ -496,6 +1078,14 @@ export async function runKbLlmJob({
 } = {}) {
     const cfg = normalizeKbLlmConfig(config);
     const source = typeof text === 'string' ? text : '';
+    // R2（第一百一十四轮）：只切片时不再把整篇正文发给模型，改问「每个确定性边界
+    // 该不该挪」。切片 + 摘要仍走分组协议（摘要本来就要读正文，同一次请求最省）。
+    if (kbLlmStrategyOf(cfg) === 'boundary') {
+        return runKbLlmBoundaryJob({ text: source, config: cfg, generate, state, runLimit, docHash, onProgress });
+    }
+    // 要不要摘要只由配置决定：切片档不要求摘要时，提示词里就不出现 summary 字段，
+    // 模型的输出 token 少一大半（R1，第一百一十三轮）。
+    const askSummary = cfg.summary === true;
     const ready = kbLlmReady(cfg);
     const plan = planKbBatches(source, cfg);
     const estimate = estimateKbLlmJob(source, cfg);
@@ -517,7 +1107,7 @@ export async function runKbLlmJob({
         return { ...base, status: 'disabled', reason: '进度与当前正文不匹配（正文或配置变了），请重新开始。' };
     }
     const startCursor = Number.isFinite(st.cursor) ? Math.max(0, Math.trunc(st.cursor)) : 0;
-    if (startCursor === 0 && estimate.overBudget) {
+    if (startCursor === 0 && cfg.maxCalls > 0 && estimate.overBudget) {
         return {
             ...base,
             status: 'over-budget',
@@ -526,7 +1116,9 @@ export async function runKbLlmJob({
                 + ' 次；没有发起任何调用。请调大上限、按章分次入库，或改回本地确定性切片。',
         };
     }
-    const limit = numberIn(runLimit, cfg.maxCallsPerRun, 1, cfg.maxCalls);
+    const limit = runLimit !== null && Number.isFinite(runLimit) && runLimit > 0
+        ? Math.trunc(runLimit)
+        : (cfg.maxCallsPerRun > 0 ? cfg.maxCallsPerRun : Infinity);
     const chunks = Array.isArray(st.chunks) ? st.chunks : [];
     const summaries = Array.isArray(st.summaries) ? st.summaries : [];
     const segments = Array.isArray(st.segments) ? st.segments : [];
@@ -552,15 +1144,15 @@ export async function runKbLlmJob({
     let stop = '';
     while (cursor < plan.batches.length) {
         if (ran >= limit) { stop = 'paused'; break; }
-        if (calls >= cfg.maxCalls) { stop = 'budget'; break; }
+        if (cfg.maxCalls > 0 && calls >= cfg.maxCalls) { stop = 'budget'; break; }
         const batch = plan.batches[cursor];
         // 分组编号必须相对本箱：模型的 from/to 是箱内编号，块正文仍按原文 span 切。
         const units = batch.units.map((unit, index) => ({ ...unit, index }));
-        const prompt = buildKbLlmPrompt({ units, source });
+        const prompt = buildKbLlmPrompt({ units, source, maxGroups: units.length, summary: askSummary });
         let groups = null;
         let note = '';
         let result = await callWithDeadline(generate, {
-            system: buildKbLlmSystemPrompt(units.length),
+            system: buildKbLlmSystemPrompt({ summary: askSummary }),
             prompt,
             maxTokens: cfg.maxOutputTokens,
             timeoutMs: cfg.timeoutMs,
@@ -582,10 +1174,10 @@ export async function runKbLlmJob({
         // 预算不够就老实降级，不能为了救一箱把总上限冲掉。
         const retryTokens = Math.min(8_000, Math.max(2_000, cfg.maxOutputTokens * 2));
         if (groups === null && result.ok && result.truncated === true
-            && retryTokens > cfg.maxOutputTokens && calls < cfg.maxCalls && ran < limit) {
+            && retryTokens > cfg.maxOutputTokens && (cfg.maxCalls <= 0 || calls < cfg.maxCalls) && ran < limit) {
             retried += 1;
             result = await callWithDeadline(generate, {
-                system: buildKbLlmSystemPrompt(units.length),
+                system: buildKbLlmSystemPrompt({ summary: askSummary }),
                 prompt,
                 maxTokens: retryTokens,
                 timeoutMs: cfg.timeoutMs,

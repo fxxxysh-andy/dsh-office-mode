@@ -8,7 +8,7 @@
  * @module dsh-office-mode/gallery-mount
  */
 import { dirname, join } from 'node:path';
-import { createGallery, createPillowThumbnailer, galleryRootDir } from './gallery.js';
+import { createGallery, createGalleryThumbnailer, galleryRootDir } from './gallery.js';
 
 /**
  * 图库根：显式 galleryDir 优先；否则与知识库同级。
@@ -35,7 +35,7 @@ export function createGalleryFor({ root, kbRoot = '', cwd = '', config = {}, gal
         root: dir,
         cwd: cwd === '' ? base : cwd,
         roots,
-        thumbnailer: createPillowThumbnailer(),
+        thumbnailer: createGalleryThumbnailer(),
         config: config ?? {},
     });
 }

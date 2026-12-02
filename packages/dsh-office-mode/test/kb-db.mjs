@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after } from 'node:test';
 import { KB_DB_FILE, KB_DB_VERSION, kbDbPath, openKbDb } from '../src/kb-db.js';
+import { kbPhraseOf } from '../src/kb.js';
 
 const ROOT = await mkdtemp(join(tmpdir(), 'dsh-kb-db-'));
 after(() => rm(ROOT, { recursive: true, force: true }));
@@ -205,6 +206,32 @@ if (!probe.ok && probe.code !== 'no-sqlite') {
         assert.equal(typeof hit.path, 'string');
     });
 
+    test('词法检索：带编号的查询优先精确短语（第一百二十三轮）', async (t) => {
+        const { handle } = await fresh(t);
+        if (!handle.fts) {
+            t.skip('本机没有 FTS5：短语臂只在 FTS 查询里生效，LIKE 回退不测排序');
+            return;
+        }
+        // 模拟真实教材：大量块头都带「2.2.1」，正文里却全是「练习 1.4.1」；
+        // 目标块在正文里整串出现「练习 2.2.1」。只按 token OR 时目标会被稀释。
+        const blocks = [];
+        for (let n = 1; n <= 40; n += 1) {
+            blocks.push(chunk(`kb:ex:${n}`, n, `第 ${n} 块：练习 1.4.1 讲向量组与线性无关。`, { head: '2.2.1 向量的线性关系' }));
+        }
+        blocks.push(chunk('kb:ex:41', 41, '## 习题\n\n练习 2.2.1 求下列向量组的极大线性无关部分组和秩。', { head: '第 2 章 习题' }));
+        await handle.syncDocuments([manifestRow('kb:ex', { chunks: blocks.length })], {
+            origin: 'workspace',
+            loadChunks: () => blocks,
+        });
+
+        assert.equal(kbPhraseOf('练习 2.2.1'), '练习 2.2.1');
+        assert.equal(kbPhraseOf('练习'), '', '单词查询没有短语臂');
+        assert.equal(kbPhraseOf('向量组的极大线性无关部分组'), '', '普通中文查询不加短语臂');
+        const hits = handle.searchLexical({ query: '练习 2.2.1', limit: 5 });
+        assert.equal(hits[0]?.chunkId, 'kb:ex:41', JSON.stringify(hits.map((hit) => [hit.chunkId, hit.score])));
+        assert.ok(hits[0].score > (hits[1]?.score ?? 0), '精确短语命中的分要明显高于 token OR 的稀释分');
+    });
+
     test('词法检索：FTS 表坏掉时退回 LIKE，结果集不退化', async (t) => {
         const { handle } = await fresh(t);
         await handle.syncDocuments([manifestRow('kb:a'), manifestRow('kb:b')], {
@@ -271,6 +298,23 @@ if (!probe.ok && probe.code !== 'no-sqlite') {
 
         assert.deepEqual(handle.allChunkIds({ filters: { docId: 'kb:a' } }), ['kb:a:1', 'kb:a:2', 'kb:a:3']);
         assert.equal(handle.allChunkIds({}).length, 4);
+    });
+
+    test('向量状态：embeddedChunkIds 只回有向量的块，重复 / 未知 id 都安全', async (t) => {
+        const { handle } = await fresh(t);
+        await handle.syncDocuments([manifestRow('kb:c', { chunks: 3 })], {
+            origin: 'workspace',
+            loadChunks: () => [chunk('kb:c:1', 1, '甲'), chunk('kb:c:2', 2, '乙'), chunk('kb:c:3', 3, '丙')],
+        });
+        handle.upsertEmbeddings([
+            { chunkId: 'kb:c:1', model: 'm', vector: [1, 0] },
+            { chunkId: 'kb:c:3', model: 'm', vector: [0, 1] },
+        ]);
+        // 面板只问「这一屏的块有哪些已经有向量」：重复 id 只算一次，未知 id 不报错。
+        assert.deepEqual(handle.embeddedChunkIds({ ids: ['kb:c:3', 'kb:c:1', 'kb:c:2', 'kb:c:1', 'kb:unknown'] }).sort(), ['kb:c:1', 'kb:c:3']);
+        assert.deepEqual(handle.embeddedChunkIds({}), []);
+        assert.deepEqual(handle.embeddedChunkIds({ ids: [] }), []);
+        assert.deepEqual(handle.missingChunkIds({ limit: 10 }).sort(), ['kb:c:2']);
     });
 
     test('关系：link / linksFor / related 两跳 / unlink', async (t) => {
@@ -441,9 +485,33 @@ if (!probe.ok && probe.code !== 'no-sqlite') {
         assert.equal(reopened.annStatus().active, total);
         assert.equal(reopened.annStatus().tombstones, 0);
 
-        // 删除整篇文档：块行、向量、图里的节点一起消失，检索不再返回旧块。
-        await reopened.syncDocuments([], { origin: 'workspace', loadChunks: () => [] });
-        assert.deepEqual(reopened.searchVector({ vector: query, limit: 5, ann: { enabled: true } }), []);
+        // 增量追平（第一百一十二轮）：图文件落后于 embeddings 表时，重新打开后应当
+        // 「装旧图 + 逐个补」，而不是整图重建 —— 补嵌入是按批进行的，每次检索都可能
+        // 多出一批新向量。这里在关库状态下再写 4 条向量，模拟「图比库旧」。
+        const more = [];
+        for (let i = 0; i < 4; i += 1) {
+            const raw = Array.from({ length: 16 }, () => random() * 2 - 1);
+            const norm = Math.hypot(...raw);
+            more.push({ chunkId: `kb:n:${total + i + 1}`, model: 'm1', vector: raw.map((x) => x / norm) });
+        }
         reopened.close();
+        const writer = await openKbDb({ dir });
+        assert.equal(writer.ok, true);
+        writer.upsertEmbeddings(more);
+        writer.close();
+        const caught = await openKbDb({ dir });
+        assert.equal(caught.ok, true);
+        // 检索侧不验证新向量：它们没有对应的 chunks 行，重算阶段会被丢掉；这里只验证
+        // 图本身追平了（这是本条的契约：旧图 + 增量补，而不是重建）。
+        const after = caught.searchVector({ vector: query, limit: 3, ann: { enabled: true, efSearch: 64 } });
+        assert.equal(after[0].chunkId, 'kb:n:8', '增量追平不能打乱原有命中的排序');
+        assert.equal(caught.annStatus().active, total + 4, '旧图要追平到 embeddings 的实际条数');
+        const synced = readdirSync(join(dir, 'index')).filter((name) => name.endsWith('.bin'));
+        assert.equal(synced.length, 1, '追平后仍只有一份索引文件（原地更新，不新增文件）');
+
+        // 删除整篇文档：块行、向量、图里的节点一起消失，检索不再返回旧块。
+        await caught.syncDocuments([], { origin: 'workspace', loadChunks: () => [] });
+        assert.deepEqual(caught.searchVector({ vector: query, limit: 5, ann: { enabled: true } }), []);
+        caught.close();
     });
 }

@@ -54,7 +54,8 @@ import { DEFAULT_THEME_ID, THEMES } from './engine/theme.js';
 export const OFFICE_SETTINGS_NS = 'dsh-office-mode';
 
 /** 八个工具的名字，供开关与提示词共用。 */
-export const TOOL_NAMES = ['office_help', 'office_run', 'office_memory', 'office_web_search', 'office_web_fetch', 'office_search_run', 'office_search_dispatch', 'office_parse_findings'];
+export const TOOL_NAMES = ['office_help', 'office_run', 'office_memory', 'office_search_dispatch'];
+
 
 /** 可调参数的上下界（设置页与校验共用同一份，避免两处漂移）。 */
 export const LIMITS = {
@@ -144,7 +145,7 @@ const PROVIDER_FIELD_NOTE = {
  * Volatile 引用、由宿主就地更新，插件不必重挂就能读到新值 —— 这正是
  * 「改完即时生效」的依据（旧版靠 settings.onChange 回调，那条路已经没有了）。
  *
- * 为什么整片置位而不是逐个写 `.volatile()`：schema 有四十多个字段，逐个写既
+ * 为什么整片置位而不是逐个写 `.volatile()`：schema 有二百来个字段，逐个写既
  * 啰嗦又容易漏掉一个 —— 而漏掉的那一刻就是设置页上一个点不动的开关。
  * 运行期 volatile 就是 `meta` 上的一个布尔位（schemastery 的 `volatile()` 实现
  * 就是 `this.extra('volatile', true)`），对每个叶子置位与逐个调用等价。
@@ -173,7 +174,7 @@ function markLeavesVolatile(schema) {
 /**
  * 造设置 schema。字段的 description 会直接显示在设置界面里，所以要写成人话。
  *
- * 分六组：工具开关 / 检索编排 / 记忆 / 后台任务模型 / 文档与缓存 / Python 计算与绘图。
+ * 按设置页的页签分八组：总览 / 办公 / 检索 / 文档 / 图库 / 记忆 / 知识库 / 召回。
  *
  * @param {object} z schemastery 实例（由宿主提供）
  */
@@ -193,20 +194,8 @@ export function createOfficeSettings(z) {
         office_memory: z.boolean()
             .description('办公记忆：读写热记忆（偏好与约定）、检索台账与归档；office_run 的自动台账也归它管')
             .default(true),
-        office_web_search: z.boolean()
-            .description('查一个事实点（网页抓取通道，免 Key）：给几条查询，抓 DuckDuckGo HTML 解析，来源直接回到对话')
-            .default(true),
-        office_web_fetch: z.boolean()
-            .description('打开一个页面取正文（网页抓取通道）：自带安全抓取，来源是 PDF 时交给 office.pdf 抽文本')
-            .default(true),
-        office_search_run: z.boolean()
-            .description('直接查一轮（内置检索）：给几条查询，插件自己的联网通道去找来源并落盘。不起子代理、不需要提纲')
-            .default(true),
         office_search_dispatch: z.boolean()
-            .description('渠道覆盖检索：给 topic 自动出提纲（brief.md 落盘）并逐渠道执行；有子代理就派子代理，否则自动用内置检索')
-            .default(true),
-        office_parse_findings: z.boolean()
-            .description('检索第三步：把子代理写下的结果文件读成紧凑摘要')
+            .description('检索：queries 直查落盘 / topic 渠道覆盖派工 / paths 读回摘要，三种用法一个开关')
             .default(true),
     })
         .description('按需启用工具。关掉的工具不会出现在模型面前，也不占每次请求的 schema 开销')
@@ -231,7 +220,7 @@ export function createOfficeSettings(z) {
             .default(DEFAULT_SEARCH_DIR),
         engine: z.union(SEARCH_ENGINES.map((id) => z.const(id)))
             .description('检索的执行引擎：auto = 先派子代理、跑不了就用插件内置检索；subagent = 只用子代理；builtin = 只用内置检索。'
-                + '子代理用插件的抓取工具（office_web_search / office_web_fetch），auto 在派工跑不了时自动走内置检索')
+                + '子代理用宿主的 web_search / web_fetch，auto 在派工跑不了时自动走内置检索')
             .default(DEFAULT_SEARCH.engine),
         provider: z.union(['auto', ...PROVIDER_IDS].map((id) => z.const(id)))
             .description('用哪条联网通道。auto = 按下面的顺序依次试（第一条成功的就用它）；'
@@ -276,11 +265,18 @@ export function createOfficeSettings(z) {
         }).description('站点清单与站点优先检索（第三十四轮新增）')
             .default({}),
         providers: z.object(Object.fromEntries(PROVIDER_IDS.map((id) => [id, z.object(Object.fromEntries(
-            Object.entries(DEFAULT_SEARCH.providers[id] ?? {}).map(([key, value]) => [key, key === 'timeoutMs'
-                ? z.number().description('这条通道单次检索的超时（毫秒）')
-                    .min(LIMITS.searchTimeoutMs.min).max(LIMITS.searchTimeoutMs.max).step(LIMITS.searchTimeoutMs.step)
-                    .default(value)
-                : z.string().description(PROVIDER_FIELD_NOTE[key] ?? key).default(value)]),
+            Object.entries(DEFAULT_SEARCH.providers[id] ?? {}).map(([key, value]) => {
+                if (key === 'timeoutMs') {
+                    return [key, z.number().description('这条通道单次检索的超时（毫秒）')
+                        .min(LIMITS.searchTimeoutMs.min).max(LIMITS.searchTimeoutMs.max).step(LIMITS.searchTimeoutMs.step)
+                        .default(value)];
+                }
+                let field = z.string().description(PROVIDER_FIELD_NOTE[key] ?? key);
+                // Key 与 OCR / embedding 的密钥同一口径：远程读时由宿主物理删掉，
+                // 设置页只能「只写不读」。不加这一条，通道 Key 会被明文读回浏览器。
+                if (key === 'apiKey') field = field.role('secret');
+                return [key, field.default(value)];
+            }),
         )).default({})])))
             .description('每条通道各自的 Key / 端点 / 模型 / 超时。deepseek-api 那条的 Key 默认取 DEEPSEEK_API_KEY，端点是 Search API 的基础地址（末尾拼 /search）')
             .default({}),
@@ -343,7 +339,7 @@ export function createOfficeSettings(z) {
                 + 'PDF 体积与页数。检索端点与 Key 在上面的「通道参数」里配')
             .default({}),
     })
-        .description('检索三步走的编排参数')
+        .description('渠道覆盖检索的编排参数')
         .default({}),
 
     // ── 记忆 ──────────────────────────────────────────────────────────────
@@ -455,6 +451,9 @@ export function createOfficeSettings(z) {
                 enabled: z.boolean()
                     .description('按需启动本机推理服务（OpenAI 兼容的 /v1/embeddings）。默认关：它要起进程、占几百 MB 内存。打开后第一次需要向量时才启动，空闲超时自动退出')
                     .default(DEFAULT_MEMORY.embedding.local.enabled),
+                backend: z.union(['auto', 'numpy', 'torch'].map((id) => z.const(id)))
+                    .description('推理后端。auto：标准 BERT（bge-small-zh）走 NumPy 手写前向——启动约 0.5 秒、RSS 约 125MB，单条慢 2–4 倍；其它结构自动退回 torch。torch 保持旧行为，numpy 强制手写前向（不兼容就启动失败）')
+                    .default(DEFAULT_MEMORY.embedding.local.backend),
                 command: z.string()
                     .description('解释器或可执行文件；留空 = 依次探测 python / py / python3。只在这个字段里填本机路径，不联网')
                     .default(DEFAULT_MEMORY.embedding.local.command),
@@ -466,11 +465,11 @@ export function createOfficeSettings(z) {
                     .min(LIMITS.kbLocalIdleMs.min).max(LIMITS.kbLocalIdleMs.max).step(LIMITS.kbLocalIdleMs.step)
                     .default(DEFAULT_MEMORY.embedding.local.idleTimeoutMs),
                 maxRssMb: z.number()
-                    .description('峰值内存硬上限（MB）。实测 bge-small-zh 在 256 token / 2 线程下约 458–558MB；超了看门狗杀进程并退回词法检索')
+                    .description('峰值内存硬上限（MB）。实测 torch 后端 458–558MB，NumPy 后端约 125MB；超了看门狗杀进程并退回词法检索')
                     .min(LIMITS.kbLocalMaxRss.min).max(LIMITS.kbLocalMaxRss.max).step(LIMITS.kbLocalMaxRss.step)
                     .default(DEFAULT_MEMORY.embedding.local.maxRssMb),
                 startupTimeoutMs: z.number()
-                    .description('启动超时（毫秒）：进程起来但没打印就绪行，就判失败并退回词法检索')
+                    .description('启动超时（毫秒）：进程起来但没打印就绪行，就判失败并退回词法检索。torch 冷启动实测 45–120 秒，NumPy 约 1 秒；默认 180 秒')
                     .min(LIMITS.kbLocalStartupMs.min).max(LIMITS.kbLocalStartupMs.max).step(LIMITS.kbLocalStartupMs.step)
                     .default(DEFAULT_MEMORY.embedding.local.startupTimeoutMs),
                 maxLength: z.number()
@@ -605,13 +604,9 @@ export function createOfficeSettings(z) {
                 .min(200).max(8000).step(100)
                 .default(DEFAULT_KB_LLM.maxOutputTokens),
             maxCallsPerRun: z.number()
-                .description('单次入库最多调用几次模型（可续跑）；到了就暂停并保留进度')
-                .min(1).max(100).step(1)
+                .description('单次入库最多调用几次模型；0 = 一次跑完（可续跑）。默认 0，不再跑 20 次就停')
+                .min(0).max(100).step(1)
                 .default(DEFAULT_KB_LLM.maxCallsPerRun),
-            maxCalls: z.number()
-                .description('这一份文档的模型调用总预算。超出预算直接拒绝，不会先烧钱再报错')
-                .min(1).max(5000).step(1)
-                .default(DEFAULT_KB_LLM.maxCalls),
             maxChunkChars: z.number()
                 .description('模型切片时单块字符上限；超过再按小节切')
                 .min(500).max(10000).step(100)
@@ -729,7 +724,7 @@ export function createOfficeSettings(z) {
             .description('fixed 时的模型 id。留空按 inherit 处理。只影响检索子代理，不影响主对话')
             .default(DEFAULT_SUBAGENT_MODEL.model),
     })
-        .description('后台任务 Agent 的模型路由。办公插件里的后台任务只有一处：检索三步走的派工子代理')
+        .description('后台任务 Agent 的模型路由。办公插件里的后台任务只有一处：渠道覆盖检索的派工子代理')
         .default({}),
 
     // ── 审美参考图库（默认不联网）──────────────────────────────────────
@@ -861,7 +856,7 @@ export function createOfficeSettings(z) {
             .description('打开后，办公会话里真正掩掉 preset 声明要关的那批宿主工具'
                 + '（命令行 / 后台任务 / 工作流 / 子代理工具 / 待办 / 技能 / 目标 / 插件管理 / 任务看板）。'
                 + '默认关闭：这些入口消失属削减能力，该由用户明确要求。'
-                + '检索三步走的派工不受影响（它用的是宿主 subagents 服务，不是 subagent 工具）。'
+                + '渠道覆盖检索的派工不受影响（它用的是宿主 subagents 服务，不是 subagent 工具）。'
                 + '即时生效：已经在跑的办公会话也会立刻重算（那些入口当场消失，不必重开）')
             .default(DEFAULT_GUARD.hideDevToolsInOffice),
     })

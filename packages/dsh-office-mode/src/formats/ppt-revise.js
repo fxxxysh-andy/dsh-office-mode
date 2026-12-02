@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import { unzip, zip } from '../engine/zip.js';
 import { parseXml, descendants, children as xmlChildren, textOf } from '../engine/xml.js';
 import { EMU_PER_CM, asArray, asNumber, asString, clampNumber } from '../engine/kit.js';
+import { reviewSlideText } from './slide-language.js';
 
 /** 幻灯片尺寸兜底（16:9）。presentation.xml 读不到时按它算「页外」判断。 */
 const DEFAULT_SLIDE = { cx: 12192000, cy: 6858000 };
@@ -451,8 +452,16 @@ function findTxBody(xml, shape) {
     return { start: shape.start + match.index, end: shape.start + match.index + match[0].length, block: match[0] };
 }
 
-/** 形状选择器 → 命中判定。选择器可以是 id / 名字 / 「第 N 页的那个」三类。 */
+/** 形状选择器 → 命中判定。选择器可以是 id / 名字 / 「第 N 页的那个」三类；数组表示任一命中。 */
 function makeMatcher(selector) {
+    if (Array.isArray(selector)) {
+        const matchers = selector.map((item) => makeMatcher(item)).filter((item) => item !== undefined);
+        if (matchers.length === 0) return undefined;
+        return {
+            label: matchers.map((item) => item.label).join(' | '),
+            test: (shape) => matchers.some((item) => item.test(shape)),
+        };
+    }
     if (typeof selector === 'number' || (typeof selector === 'string' && /^\d+$/.test(selector.trim()))) {
         const id = Number.parseInt(String(selector).trim(), 10);
         return { label: `#${id}`, test: (shape) => shape.id === id };
@@ -755,6 +764,515 @@ function layoutNameByPart(files, decoder) {
  * 插图与改文字可以放在同一批 ops 里：插图那条走 `insertPictureIntoPage()`（要同时动
  * slide XML、rels、[Content_Types].xml 与媒体部件），改文字那条走 `applyOp()`（只动一个形状的切片）。
  */
+/** review 的「内容偏薄」判定：只看内容页，封面/章节/结尾/引用/单句陈述不参与。 */
+const FULLNESS_CHROME = new Set([
+    'Title', 'Subtitle', 'Kicker', 'Presenter', 'Date',
+    'Footer Text', 'Footer Rule', 'Page Number',
+    'Title Band', 'Title Band Rule', 'Title Accent',
+    'Cover Glow', 'Cover Band', 'Cover Accent',
+    'Section Spine', 'Section Number', 'Section Accent',
+    'Closing Band', 'Closing Accent', 'Quote Mark', 'Column Divider',
+]);
+const HELPER_NAME_RE = /^(Card|Step Card|KPI Card|Compare|Icon|Panel|Banner|Timeline|Roadmap|Gallery|Agenda|Matrix)/;
+const BLEED_DECOR_NAMES = new Set([
+    'Cover Glow', 'Cover Band', 'Cover Accent',
+    'Title Band', 'Title Band Rule', 'Title Accent',
+    'Section Spine', 'Section Accent',
+    'Closing Band', 'Closing Accent', 'Footer Rule',
+]);
+
+/**
+ * 一页的「体量」检查：文字太少且没有任何视觉锚点时，给一条可执行的补法。
+ * 只报内容页；封面 / 章节 / 结尾 / 引用 / 单句陈述天生就该空。
+ */
+function fullnessIssue(page, pageNumber) {
+    const layout = asString(page.layout);
+    if (['封面', '章节', '结尾', '引用'].includes(layout)) return undefined;
+    const body = page.shapes.filter((shape) => !FULLNESS_CHROME.has(shape.name));
+    const words = body.reduce((sum, shape) => sum + asString(shape.text).replace(/\s+/g, '').length, 0);
+    const paragraphs = body.reduce((sum, shape) => sum + (shape.paragraphs ?? 0), 0);
+    const visualCount = page.shapes.filter((shape) => ['pic', 'graphicFrame', 'cxnSp', 'grpSp'].includes(shape.kind)
+        || HELPER_NAME_RE.test(shape.name)).length;
+    if (layout === '陈述' && visualCount === 0) return undefined;
+    if (words === 0 && visualCount === 0) return undefined;
+    // 只有版式助手的具名形状才算「卡片/图标页」；表格、图表、单图不该套用卡片的补法。
+    const helper = page.shapes.some((shape) => HELPER_NAME_RE.test(shape.name));
+    if (helper && words >= 80) return undefined;
+    if (!helper && layout !== '要点') return undefined;
+    if (!helper && words >= 120) return undefined;
+    const severe = helper ? words < 40 : (words < 40 || paragraphs < 3);
+    const titleShape = page.shapes.find((shape) => shape.name === 'Title');
+    const title = asString(titleShape?.text).slice(0, 24);
+    const where = title === '' ? '这一页' : `「${title}」`;
+    const suggestion = helper
+        ? '每张卡/每个图标补一句 15–40 字的说明、数据或例子；卡片页再用 fill:true 铺满版心。'
+        : '把并列要点改成 deck.cards({ columns: 2, fill: true, items: [{ title, body, icon }] }) 或 deck.iconGrid；'
+            + '有数字用 deck.kpi，有先后用 deck.steps / timeline，有图用 deck.imageText；每条补一句数据或例子。';
+    return {
+        page: pageNumber,
+        shape: null,
+        name: '页面',
+        kind: 'fullness',
+        code: helper ? 'THIN_HELPER' : 'SPARSE_PAGE',
+        label: helper ? '内容偏薄' : '文字页偏空',
+        severity: severe ? 'high' : 'medium',
+        text: title,
+        message: `${where}正文只有 ${words} 字（${paragraphs} 段）`
+            + (helper ? '，卡片/图标里的说明偏少。' : '，页面上没有图、卡、数字或流程图，底部会空出一截。'),
+        suggestion,
+    };
+}
+
+/**
+ * 只读审阅：把「哪里读起来像 AI」「哪里版式会压字/越界」「哪一页内容太薄」逐条列出来。
+ *
+ * 与 `read()` 的分工：`read()` 给整篇报告与少量汇总告警，适合生成后自动复检；
+ * 这里按页/按形状给**可执行**的条目（shape id + fix），适合改一版、再 review 一版。
+ * 不写文件、不改 XML，所以反复调用没有副作用。
+ *
+ * @param {string} path
+ * @param {{slides?: unknown, language?: boolean, layout?: boolean, fullness?: boolean, max?: number}} [options]
+ * @param {object} env
+ */
+export function review(path, options, env) {
+    const opts = options ?? {};
+    const listing = readSlides(path, env);
+    const bytes = env.readFile(path);
+    const files = unzip(bytes);
+    const decoder = new TextDecoder('utf-8');
+    const parts = orderedSlideParts(files, decoder);
+    const size = slideSize(files, decoder);
+    const pageNumbers = resolvePages(opts.slides, listing.pages.length);
+    const max = Number.isFinite(opts.max) ? Math.max(1, opts.max) : 40;
+    const margin = cmToEmu(1.27);
+    const issues = [];
+    const reviewed = [];
+    let shapeCount = 0;
+
+    for (const pageNumber of pageNumbers) {
+        const page = listing.pages[pageNumber - 1];
+        if (page === undefined || page.missing === true) continue;
+        reviewed.push(pageNumber);
+        const shapes = page.shapes;
+        shapeCount += shapes.length;
+        const partName = parts[pageNumber - 1];
+        const xml = decoder.decode(files.get(partName));
+
+        if (opts.language !== false) {
+            for (const shape of shapes) {
+                if (shape.kind !== 'sp' || asString(shape.text).trim() === '') continue;
+                for (const hit of reviewSlideText(shape.text, { title: shape.name === 'Title' })) {
+                    issues.push({
+                        page: pageNumber,
+                        shape: shape.id,
+                        name: shape.name,
+                        kind: 'language',
+                        code: hit.code,
+                        label: hit.label,
+                        severity: hit.severity,
+                        text: hit.text,
+                        span: hit.span,
+                        message: hit.message,
+                        suggestion: hit.suggestion,
+                    });
+                }
+            }
+        }
+
+        if (opts.layout !== false) {
+            const boxes = new Map();
+            for (const shape of shapes) {
+                if (shape.x === null || shape.y === null || shape.w === null || shape.h === null) continue;
+                const box = {
+                    x: cmToEmu(shape.x), y: cmToEmu(shape.y),
+                    w: cmToEmu(shape.w), h: cmToEmu(shape.h),
+                };
+                boxes.set(shape.id, box);
+                // 版式自己的装饰带是故意出血的（发光圆甚至压在页外），不是用户摆错
+                if (BLEED_DECOR_NAMES.has(shape.name)) continue;
+                // 出血色带/满版底图会贴着页边：CM 读写往返有不到 0.01cm 的误差，
+                // 不留容差会把每页的 Title Band / Cover Band 都报成越页。
+                const bleed = cmToEmu(0.05);
+                const outside = box.x < -bleed || box.y < -bleed
+                    || box.x + box.w > size.cx + bleed || box.y + box.h > size.cy + bleed;
+                if (!outside) continue;
+                const nx = Math.min(Math.max(box.x, margin), Math.max(margin, size.cx - margin - box.w));
+                const ny = Math.min(Math.max(box.y, margin), Math.max(margin, size.cy - margin - box.h));
+                issues.push({
+                    page: pageNumber,
+                    shape: shape.id,
+                    name: shape.name,
+                    kind: 'layout',
+                    code: 'OFF_PAGE',
+                    severity: 'high',
+                    text: '',
+                    message: '形状超出页面：现在位于 (' + emuToCm(box.x).toFixed(2) + ', '
+                        + emuToCm(box.y).toFixed(2) + ')cm，尺寸 '
+                        + emuToCm(box.w).toFixed(2) + '×' + emuToCm(box.h).toFixed(2)
+                        + 'cm，页面只有 ' + emuToCm(size.cx).toFixed(2) + '×'
+                        + emuToCm(size.cy).toFixed(2) + 'cm。',
+                    suggestion: '用 fix 里的 move 把整块移回页内；如果它本来就要出血，确认裁切后仍保留关键信息。',
+                    fix: { slide: pageNumber, shape: shape.id, move: { x: emuToCm(nx), y: emuToCm(ny) } },
+                });
+            }
+
+            for (const shape of shapes) {
+                if (shape.editable !== true || shape.kind !== 'sp' || asString(shape.text).trim() === '') continue;
+                const box = boxes.get(shape.id);
+                if (box === undefined) continue;
+                const sliced = sliceShapes(xml).find((item) => item.id === shape.id);
+                if (sliced === undefined) continue;
+                const txBody = findTxBody(xml, sliced);
+                if (txBody === undefined) continue;
+                const needed = estimateTextHeight(txBody.block, box.w);
+                // 估算值本身偏保守：卡片正文常见 0.5cm 框、估 0.67cm，实际一行放得下。
+                // 只报「多出半厘米以上」的真实溢出，避免每张卡都来一条。
+                if (needed <= box.h * 1.25 || needed - box.h <= cmToEmu(0.35)) continue;
+                issues.push({
+                    page: pageNumber,
+                    shape: shape.id,
+                    name: shape.name,
+                    kind: 'layout',
+                    code: 'TEXT_OVERFLOW',
+                    severity: shape.name === 'Title' ? 'high' : 'medium',
+                    text: asString(shape.text).slice(0, 40),
+                    message: '文字按当前字号估算需要 ' + emuToCm(needed).toFixed(2)
+                        + 'cm 高，文本框只有 ' + emuToCm(box.h).toFixed(2)
+                        + 'cm；多出来的行会被裁掉，或压到下一块。',
+                    suggestion: '减字、缩小字号，或用 fit:true 按内容重算高度；调完确认下面一块没有被压住。',
+                    fix: { slide: pageNumber, shape: shape.id, fit: true },
+                });
+            }
+
+            const textShapes = shapes.filter((shape) => shape.kind === 'sp'
+                && asString(shape.text).trim() !== '' && boxes.has(shape.id));
+            for (let i = 0; i < textShapes.length; i += 1) {
+                for (let j = i + 1; j < textShapes.length; j += 1) {
+                    const a = boxes.get(textShapes[i].id);
+                    const b = boxes.get(textShapes[j].id);
+                    const overlapW = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+                    const overlapH = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+                    if (overlapW <= 0 || overlapH <= 0) continue;
+                    const area = overlapW * overlapH;
+                    if (area <= cmToEmu(1) * cmToEmu(1)) continue;
+                    const ratio = area / Math.min(a.w * a.h, b.w * b.h);
+                    if (ratio <= 0.35) continue;
+                    issues.push({
+                        page: pageNumber,
+                        shape: textShapes[j].id,
+                        name: textShapes[j].name,
+                        kind: 'layout',
+                        code: 'OVERLAP',
+                        severity: 'medium',
+                        text: '',
+                        message: '「' + textShapes[i].name + '」与「' + textShapes[j].name
+                            + '」的文本框重叠约 ' + Math.round(ratio * 100)
+                            + '%，至少一块的文字会被盖住。',
+                        suggestion: '把其中一块挪开或调小；只在确实要叠字时保留（例如标题压在色块上）。',
+                    });
+                }
+            }
+        }
+
+        if (opts.fullness !== false) {
+            const thin = fullnessIssue(page, pageNumber);
+            if (thin !== undefined) issues.push(thin);
+        }
+    }
+
+    const order = { high: 0, medium: 1 };
+    const kindOrder = { language: 0, layout: 1, fullness: 2 };
+    issues.sort((a, b) => a.page - b.page
+        || (order[a.severity] ?? 2) - (order[b.severity] ?? 2)
+        || (kindOrder[a.kind] ?? 3) - (kindOrder[b.kind] ?? 3));
+    const counts = {
+        pages: reviewed.length,
+        shapes: shapeCount,
+        issues: issues.length,
+        high: issues.filter((item) => item.severity === 'high').length,
+        medium: issues.filter((item) => item.severity === 'medium').length,
+        byCode: {},
+    };
+    for (const issue of issues) counts.byCode[issue.code] = (counts.byCode[issue.code] ?? 0) + 1;
+    const shown = issues.slice(0, max);
+    return {
+        ok: true,
+        format: 'pptx',
+        path: asString(path),
+        reviewed,
+        issues: shown,
+        truncated: issues.length > shown.length,
+        counts,
+        hint: issues.length === 0
+            ? '没有发现语言、版式或内容体量问题；继续用 office.ppt.revise 改文字与排版即可。'
+            : '先改 high：标题口号换成结论句（对象 + 数字/变化 + 所以怎样），越页用 fix 里的 move，'
+                + '文字溢出用 fit:true；SPARSE_PAGE / THIN_HELPER 需要补内容或改用 cards / kpi / steps，'
+                + '修完再 review 一版确认清零。',
+    };
+}
+
+const ALIGNMENTS = new Set(['left', 'right', 'center', 'top', 'middle', 'bottom']);
+
+function geometryOf(xml, shape) {
+    const xfrm = findXfrm(xml, shape);
+    if (xfrm === undefined || xfrm.x === undefined || xfrm.y === undefined
+        || xfrm.w === undefined || xfrm.h === undefined) return undefined;
+    return { x: xfrm.x, y: xfrm.y, w: xfrm.w, h: xfrm.h };
+}
+
+function isChildName(name, root) {
+    return root !== '' && name !== root && name.startsWith(root + ' ');
+}
+
+function unionBox(xml, members) {
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (const member of members) {
+        const box = geometryOf(xml, member);
+        if (box === undefined) continue;
+        x0 = Math.min(x0, box.x);
+        y0 = Math.min(y0, box.y);
+        x1 = Math.max(x1, box.x + box.w);
+        y1 = Math.max(y1, box.y + box.h);
+    }
+    return x0 === Infinity ? undefined : { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+/** 把形状按「根 + 同名前缀子形状」聚成组；只匹配到子形状时，它自己就是一组。 */
+function groupShapes(xml, shapes, matcher) {
+    const matched = shapes.filter((shape) => matcher.test(shape));
+    if (matched.length === 0) return [];
+    const roots = matched.filter((shape) => !matched.some((other) => other !== shape
+        && isChildName(shape.name, other.name)));
+    const groups = [];
+    for (const root of roots) {
+        const members = shapes.filter((shape) => shape.name === root.name
+            || isChildName(shape.name, root.name));
+        const box = unionBox(xml, members);
+        if (box !== undefined) groups.push({ root, members, box });
+    }
+    return groups;
+}
+
+function targetFrame(op, xml, shapes, size, warnings) {
+    const to = op.to;
+    if (to !== undefined && asString(to).toLowerCase() === 'page') {
+        return { x: 0, y: 0, w: size.cx, h: size.cy, label: 'page' };
+    }
+    if (to !== undefined) {
+        const matcher = makeMatcher(to);
+        if (matcher !== undefined) {
+            const box = unionBox(xml, shapes.filter((shape) => matcher.test(shape)));
+            if (box !== undefined) return { ...box, label: matcher.label };
+            warnings.push('to 选择器 ' + matcher.label + ' 没有匹配到形状，已按页边距对齐');
+        }
+    }
+    const margin = op.marginCm === undefined ? cmToEmu(1.27) : cmToEmu(asNumber(op.marginCm, 1.27));
+    return {
+        x: margin,
+        y: margin,
+        w: Math.max(1, size.cx - margin * 2),
+        h: Math.max(1, size.cy - margin * 2),
+        label: 'margin',
+    };
+}
+
+function alignDelta(box, frame, align) {
+    if (align === 'left') return { dx: frame.x - box.x, dy: 0 };
+    if (align === 'right') return { dx: frame.x + frame.w - (box.x + box.w), dy: 0 };
+    if (align === 'center') return { dx: (frame.x + frame.w / 2) - (box.x + box.w / 2), dy: 0 };
+    if (align === 'top') return { dx: 0, dy: frame.y - box.y };
+    if (align === 'bottom') return { dx: 0, dy: frame.y + frame.h - (box.y + box.h) };
+    return { dx: 0, dy: (frame.y + frame.h / 2) - (box.y + box.h / 2) };
+}
+
+function alignLabel(align) {
+    return {
+        left: '左', right: '右', center: '水平居中',
+        top: '顶', bottom: '底', middle: '垂直居中',
+    }[align] ?? align;
+}
+
+/** 一次把多个形状平移同样的量；从后往前 splice，前面的下标不会被打乱。 */
+function shiftShapes(xml, moves) {
+    const unique = new Map();
+    for (const move of moves) unique.set(move.shape.start, move);
+    const list = [...unique.values()].sort((a, b) => b.shape.start - a.shape.start);
+    let next = xml;
+    for (const move of list) {
+        const xfrm = findXfrm(next, move.shape);
+        if (xfrm === undefined || xfrm.off === undefined) continue;
+        const off = setAttr(setAttr(xfrm.off, 'x', String((xfrm.x ?? 0) + move.dx)),
+            'y', String((xfrm.y ?? 0) + move.dy));
+        next = splice(next, xfrm.start, xfrm.end, xfrm.block.replace(xfrm.off, off));
+    }
+    return next;
+}
+
+function outOfPageWarnings(xml, members, size) {
+    const out = [];
+    for (const member of members) {
+        const box = geometryOf(xml, member);
+        if (box === undefined) continue;
+        if (box.x >= 0 && box.y >= 0 && box.x + box.w <= size.cx && box.y + box.h <= size.cy) continue;
+        out.push('「' + (member.name || '#' + member.id) + '」排完后超出页面（x '
+            + emuToCm(box.x).toFixed(2) + 'cm, y ' + emuToCm(box.y).toFixed(2) + 'cm），'
+            + '请缩小 marginCm、换 to 目标或减少一列');
+    }
+    return out;
+}
+
+/** 组移动：根形状带同名前缀子形状时，move 默认整组一起走，避免「卡片底走了、字没走」。 */
+function applyGroupMove(xml, members, root, op, size) {
+    const xfrm = findXfrm(xml, root);
+    if (xfrm === undefined || xfrm.off === undefined) {
+        return { ok: false, reason: '这个形状没有 a:xfrm，本引擎无法改它的几何' };
+    }
+    const move = op.move !== null && typeof op.move === 'object' ? op.move : {};
+    let dx;
+    let dy;
+    if (move.x !== undefined && move.y !== undefined) {
+        dx = cmToEmu(move.x) - (xfrm.x ?? 0);
+        dy = cmToEmu(move.y) - (xfrm.y ?? 0);
+    } else {
+        dx = cmToEmu(move.dx ?? 0);
+        dy = cmToEmu(move.dy ?? 0);
+        if (dx === 0 && dy === 0) return { ok: false, reason: 'move 需要 x/y 或非零的 dx/dy' };
+    }
+    if (dx === 0 && dy === 0) return { ok: false, reason: '位置没有变化' };
+    const next = shiftShapes(xml, members.map((shape) => ({ shape, dx, dy })));
+    return {
+        ok: true,
+        xml: next,
+        label: 'move',
+        detail: {
+            x: xfrm.x === undefined ? undefined : emuToCm(xfrm.x + dx),
+            y: xfrm.y === undefined ? undefined : emuToCm(xfrm.y + dy),
+            w: xfrm.w === undefined ? undefined : emuToCm(xfrm.w),
+            h: xfrm.h === undefined ? undefined : emuToCm(xfrm.h),
+            moved: members.length,
+        },
+        warnings: outOfPageWarnings(next, members, size),
+    };
+}
+
+/** 对一组形状做整组对齐/等间距；只改 a:off，宽高与子形状相对位置保持不变。 */
+function applyGroupOp(xml, shapes, matcher, op, size, page) {
+    if (op.align !== undefined && op.distribute !== undefined) {
+        return { ok: false, reason: 'align 与 distribute 不要写在同一操作里，分两条更容易看出是哪一步生效' };
+    }
+    const groups = groupShapes(xml, shapes, matcher);
+    if (groups.length === 0) return { ok: false, reason: '找不到形状 ' + matcher.label };
+    const warnings = [];
+
+    if (op.align !== undefined) {
+        const align = asString(op.align).toLowerCase();
+        if (!ALIGNMENTS.has(align)) {
+            return { ok: false, reason: 'align 只支持 left/right/center/top/middle/bottom，收到 ' + JSON.stringify(op.align) };
+        }
+        const frame = targetFrame(op, xml, shapes, size, warnings);
+        const edits = [];
+        let moved = 0;
+        let dx = 0;
+        let dy = 0;
+        for (const group of groups) {
+            const delta = alignDelta(group.box, frame, align);
+            if (delta.dx === 0 && delta.dy === 0) continue;
+            dx = delta.dx;
+            dy = delta.dy;
+            edits.push({ group, dx: delta.dx, dy: delta.dy });
+            moved += group.members.length;
+        }
+        if (edits.length === 0) {
+            return { ok: false, reason: '已经' + alignLabel(align) + '对齐，没有改动' };
+        }
+        const moves = edits.flatMap((edit) => edit.group.members.map((shape) => ({
+            shape, dx: edit.dx, dy: edit.dy,
+        })));
+        const next = shiftShapes(xml, moves);
+        return {
+            ok: true,
+            xml: next,
+            label: 'align',
+            detail: {
+                align,
+                to: frame.label,
+                groups: edits.length,
+                moved,
+                dxCm: emuToCm(dx),
+                dyCm: emuToCm(dy),
+            },
+            warnings: [...warnings, ...outOfPageWarnings(next, moves.map((move) => move.shape), size)],
+        };
+    }
+
+    const axis = asString(op.distribute).toLowerCase();
+    if (axis !== 'horizontal' && axis !== 'vertical') {
+        return { ok: false, reason: 'distribute 只支持 horizontal/vertical，收到 ' + JSON.stringify(op.distribute) };
+    }
+    if (groups.length < 2) {
+        return { ok: false, reason: 'distribute 至少要 2 个组，当前匹配到 ' + groups.length + ' 个' };
+    }
+    const key = axis === 'horizontal' ? 'x' : 'y';
+    const length = axis === 'horizontal' ? 'w' : 'h';
+    const ordered = groups.slice().sort((a, b) => a.box[key] - b.box[key]);
+    const last = ordered[ordered.length - 1];
+    let gap;
+    if (op.gapCm !== undefined) {
+        gap = cmToEmu(asNumber(op.gapCm, 0));
+    } else {
+        const span = (last.box[key] + last.box[length]) - ordered[0].box[key];
+        const total = ordered.reduce((sum, group) => sum + group.box[length], 0);
+        gap = (span - total) / (ordered.length - 1);
+        if (gap < 0) {
+            warnings.push('组之间本来就有重叠，首尾固定后只能按负间距等分；先缩短内容或减少组数');
+        }
+    }
+    let cursor = ordered[0].box[key];
+    const edits = [];
+    let moved = 0;
+    for (const group of ordered) {
+        const delta = cursor - group.box[key];
+        if (delta !== 0) {
+            edits.push({
+                group,
+                dx: axis === 'horizontal' ? delta : 0,
+                dy: axis === 'vertical' ? delta : 0,
+            });
+            moved += group.members.length;
+        }
+        cursor += group.box[length] + gap;
+    }
+    if (edits.length === 0) return { ok: false, reason: '间距已经一致，没有改动' };
+    if (op.gapCm !== undefined) {
+        warnings.push('第一组保持原位，其余组按 gapCm 依次排开');
+        const end = cursor - gap;
+        if (end > (axis === 'horizontal' ? size.cx : size.cy)) {
+            warnings.push('按 gapCm 排完最后一组会到 ' + emuToCm(end).toFixed(2) + 'cm，超出页面');
+        }
+    } else {
+        warnings.push('首尾两组保持原位，中间组按等间距重排');
+    }
+    const moves = edits.flatMap((edit) => edit.group.members.map((shape) => ({
+        shape, dx: edit.dx, dy: edit.dy,
+    })));
+    const next = shiftShapes(xml, moves);
+    return {
+        ok: true,
+        xml: next,
+        label: 'distribute',
+        detail: {
+            axis,
+            groups: edits.length,
+            moved,
+            gapCm: emuToCm(gap),
+        },
+        warnings: [...warnings, ...outOfPageWarnings(next, moves.map((move) => move.shape), size)],
+    };
+}
+
 export function revise(path, ops, env) {
     const list = asArray(ops);
     const bytes = env.readFile(path);
@@ -819,6 +1337,47 @@ export function revise(path, ops, env) {
             }
             return;
         }
+        // 整组排版（align/distribute）改的是多个形状的位置，而一个「组」由名字前缀
+        // 决定（Card 1 + Card 1 Title/Body），无法用单形状的 applyOp 表达，所以单独分流。
+        if (op.align !== undefined || op.distribute !== undefined) {
+            const textKeys = ['setText', 'replace', 'style', 'fit', 'move', 'resize']
+                .filter((key) => op[key] !== undefined);
+            if (textKeys.length > 0) {
+                skipped.push({ op: where, reason: 'align/distribute 只做整组位置，不能和 ' + textKeys.join('/') + ' 写在同一操作里' });
+                return;
+            }
+            const groupMatcher = makeMatcher(op.shape);
+            if (groupMatcher === undefined) {
+                skipped.push({ op: where, reason: 'align/distribute 需要 shape 选择器（组名、id 或数组）' });
+                return;
+            }
+            let groupHits = 0;
+            for (const pageNumber of pageNumbers) {
+                const partName = parts[pageNumber - 1];
+                const xml = xmlOf(partName);
+                const result = applyGroupOp(xml, sliceShapes(xml), groupMatcher, op, size, pageNumber);
+                if (result.ok !== true) {
+                    skipped.push({ op: where, page: pageNumber, reason: result.reason });
+                    continue;
+                }
+                byPart.set(partName, result.xml);
+                groupHits += 1;
+                for (const message of result.warnings ?? []) {
+                    warnings.push('第 ' + pageNumber + ' 页 ' + groupMatcher.label + '：' + message);
+                }
+                applied.push({
+                    op: result.label,
+                    page: pageNumber,
+                    shape: groupMatcher.label,
+                    ...(result.detail ?? {}),
+                });
+            }
+            if (groupHits === 0) {
+                const onPages = pageNumbers.length === parts.length ? '整篇' : '第 ' + pageNumbers.join('、') + ' 页';
+                skipped.push({ op: where, reason: onPages + '没有可整体移动的形状 ' + groupMatcher.label });
+            }
+            return;
+        }
         const matcher = makeMatcher(op.shape);
         if (matcher === undefined) {
             skipped.push({ op: where, reason: 'shape 必须给 id、形状名或类型名（title/subtitle/…）' });
@@ -830,7 +1389,8 @@ export function revise(path, ops, env) {
         for (const pageNumber of pageNumbers) {
             const partName = parts[pageNumber - 1];
             let xml = xmlOf(partName);
-            const shapes = sliceShapes(xml).filter((shape) => matcher.test(shape));
+            const allShapes = sliceShapes(xml);
+            const shapes = allShapes.filter((shape) => matcher.test(shape));
             if (shapes.length === 0) continue;
             candidates += shapes.length;
             if (shapes.length > 1) {
@@ -838,7 +1398,18 @@ export function revise(path, ops, env) {
             }
             // 从后往前改：前面的替换会移动后面形状的下标
             for (const shape of shapes.slice().sort((a, b) => b.start - a.start)) {
-                const result = applyOp(xml, shape, op, size, pageNumber);
+                // move 默认整组走：助手页的 Card 1 / Step Card 1 由一个底 + 几个文本框组成，
+                // 只挪底会把文字留在原处。显式写 group:false 才只动命中的那一个。
+                const canGroupMove = op.move !== undefined && op.group !== false
+                    && !Array.isArray(op.shape) && op.resize === undefined
+                    && op.setText === undefined && op.replace === undefined
+                    && op.style === undefined && op.fit !== true;
+                const members = canGroupMove
+                    ? allShapes.filter((item) => item.name === shape.name || isChildName(item.name, shape.name))
+                    : [shape];
+                const result = members.length > 1
+                    ? applyGroupMove(xml, members, shape, op, size)
+                    : applyOp(xml, shape, op, size, pageNumber);
                 if (result.ok !== true) {
                     skipped.push({ op: where, page: pageNumber, shape: shape.name || `#${shape.id}`, reason: result.reason });
                     continue;

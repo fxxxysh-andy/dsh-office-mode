@@ -156,6 +156,13 @@ window.__ModuleLoader__.load({
             { value: "llm", label: "llm —— 侧路模型只看编号与块头，回编号" },
         ];
 
+        /** 本地推理后端（第一百二十一轮）：auto 按模型结构选，numpy 省内存但慢。 */
+        const LOCAL_BACKEND_OPTIONS = [
+            { value: "auto", label: "auto —— 标准 BERT 用 NumPy（快启动/省内存），其它退回 torch" },
+            { value: "numpy", label: "numpy —— 强制手写前向（约 125MB，单条慢 2–4 倍）" },
+            { value: "torch", label: "torch —— 旧后端（约 500MB，单条快）" },
+        ];
+
         /** 召回质量策略。值必须与服务端 schema 的 union 一致。 */
         const RECALL_POLICY_OPTIONS = [
             { value: "strict-v1", label: "strict-v1 —— 按相关度分档，低相关的丢掉" },
@@ -292,6 +299,10 @@ window.__ModuleLoader__.load({
         // 知识库每页可选条数：与服务端 kb-page.js 的 KB_PAGE_MAX(100) 对齐，
         // 这里只列合法档位，避免用户填出会被服务端 clamp 的怪数字。
         const PAGE_SIZES = [20, 50, 100];
+    // 块清单每页条数（第一百二十轮）：一份长文档动辄上百块，一次全铺会把
+    // 正文与工具条挤出首屏；默认 20，与文档清单的页大小同档。
+    const KB_CHUNK_PAGE_SIZES = [20, 50, 100];
+    const KB_CHUNK_PAGE_DEFAULT = 20;
         // 摘要块每页档位：默认 10，摘要正文长，一页多会又把页面拉长。
         const SUMMARY_PAGE_SIZES = [10, 20, 50];
         // 统一入口的本地预检（第九十六轮）：选完文件**先看类型与体积**再决定要不要
@@ -375,10 +386,58 @@ window.__ModuleLoader__.load({
         const KB_ASSET_PATH = "/office-memory/kb-asset";
         /** 图库统一入口：GET 浏览/检索/取图，POST 入库/手工标签/描述/向量。 */
         const GALLERY_PATH = "/office-memory/gallery";
+        /** 图库列表分页：服务端 list/search 都接受 offset + limit（上限 200）。 */
+        const GALLERY_PAGE_SIZES = [24, 48, 96];
+        const GALLERY_PAGE_DEFAULT = 48;
         /** 宿主已配置模型清单（只读）：上传时可从真实模型里选，避免手填 id 猜错。 */
         const LLM_MODELS_PATH = "/office-memory/llm-models";
         /** 文件识别（OCR）：POST {path, purpose}，走 DeepSeek 官方 /v1/tools/ocr。 */
         const OCR_PATH = "/office-memory/ocr";
+        /**
+         * 大文件分片暂存（第一百一十三轮）：原始字节上传，服务端按页拆分。
+         *
+         * 与 kb-upload 的 JSON 通道分工：那个通道把文件 base64 再套 JSON，24 MB 内容
+         * 就要 32 MB 请求体；这条直接把 File 当 body（application/pdf），内存里只有一份。
+         * 上传成功后，分片正文留在服务端私有暂存目录，客户端只拿元数据与 token。
+         */
+        const KB_STAGE_PATH = "/office-memory/kb-stage";
+        const KB_STAGE_PART_PATH = "/office-memory/kb-stage-part";
+        /** 原始体上限：与服务端 view.js 的 KB_STAGE_BODY_LIMIT 对齐（256 MiB）。 */
+        const KB_STAGE_MAX_BYTES = 256 * 1024 * 1024;
+
+        /**
+         * 首屏取数超时（第一百三十轮）。
+         *
+         * 服务重启后，旧页面里那条 fetch 可能永远不 resolve：浏览器既不报错，也不会
+         * 触发 loading=false，于是「记忆 / 知识库 / 图库」全停在「正在读取记忆…」，
+         * 看起来像整站连接不上。给首屏请求一个明确的超时，失败就照实显示并让用户刷新。
+         */
+        const KB_VIEW_TIMEOUT_MS = 15000;
+
+        /**
+         * 只读 GET 的统一超时：服务重启后旧页面里的 fetch 可能永远悬挂。
+         * 超时统一成 AbortError，调用方据此写「刷新页面再试」，不要把浏览器的
+         * 原生 abort 文案直接丢给用户。
+         */
+        function fetchRead(url, init) {
+            const controller = typeof AbortController === "function" ? new AbortController() : null;
+            const timer = controller !== null ? setTimeout(() => controller.abort(), KB_VIEW_TIMEOUT_MS) : null;
+            let pending;
+            try {
+                pending = fetch(url, Object.assign({}, init || {}, controller !== null ? { signal: controller.signal } : {}));
+            } catch (error) {
+                if (timer !== null) clearTimeout(timer);
+                throw error;
+            }
+            return Promise.resolve(pending).catch((error) => {
+                if (error && (error.name === "AbortError" || /abort/i.test(String(error.message || "")))) {
+                    const timeoutError = new Error("读取超时：服务可能刚重启，刷新页面再试。");
+                    timeoutError.name = "AbortError";
+                    throw timeoutError;
+                }
+                throw error;
+            }).finally(() => { if (timer !== null) clearTimeout(timer); });
+        }
 
         /** 宿主目录选择器：由 apply 的可选 uiWorkspace 注入，拿不到时为 null。 */
         let HOST_PICK_DIRECTORY = null;
@@ -654,37 +713,6 @@ window.__ModuleLoader__.load({
                 color: "inherit"
             }, T.label),
             locatorStats: Object.assign({ marginTop: "6px" }, dim(T.note)),
-            // ── 设置页仪表盘（第八十六轮）──
-            // 一张下沉底的概览卡 + 四枚抬升表面的指标卡。数字用等宽字，
-            // 与记忆面板的指标块是同一套读法（用户给的目标页就是这种卡片网格）。
-            settingsHero: {
-                marginBottom: "16px", padding: "16px 16px 14px",
-                borderRadius: M.radiusLg,
-                border: "1px solid " + M.stroke,
-                background: M.sunken,
-                boxShadow: M.soft
-            },
-            heroKicker: {
-                fontFamily: M.mono, fontSize: "9.5px", letterSpacing: "0.14em",
-                textTransform: "uppercase", color: M.caption, marginBottom: "4px"
-            },
-            heroTitle: Object.assign({ margin: "0 0 2px" }, T.title),
-            heroNote: Object.assign({ margin: "0 0 14px" }, dim(T.note)),
-            heroFacts: { display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "8px" },
-            heroFact: {
-                padding: "11px 12px 10px", borderRadius: "12px",
-                border: "1px solid " + M.stroke,
-                background: M.surface,
-                boxShadow: M.soft
-            },
-            heroFactTop: { display: "flex", alignItems: "center", gap: "6px", marginBottom: "5px" },
-            heroFactDot: { width: "6px", height: "6px", borderRadius: M.pill, flex: "0 0 auto" },
-            heroFactLabel: { fontSize: "10.5px", color: M.textTertiary, letterSpacing: "0.03em" },
-            heroFactValue: {
-                fontFamily: M.mono, fontSize: "20px", fontWeight: 650,
-                lineHeight: 1.15, letterSpacing: "-0.02em", color: M.text, ...NUM
-            },
-            heroFactNote: { marginTop: "3px", fontSize: "10px", lineHeight: 1.45, color: M.caption },
             quickBar: { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", marginBottom: "10px" },
             callout: {
                 padding: "10px 12px",
@@ -1676,14 +1704,32 @@ window.__ModuleLoader__.load({
         function NumberField(props) {
             const [draft, setDraft] = React.useState(String(props.value));
             React.useEffect(() => { setDraft(String(props.value)); }, [props.value]);
+            // 离开设置页（切页签 / 关对话框）时不会再触发 blur：把还没提交的草稿在
+            // 卸载前补交。否则「改完数字直接点别的页签」等于没改 —— 用户看到的就是
+            // 「默认设置离开会丢失」。写完不回写 state（组件已经在卸载）。
+            const draftRef = React.useRef(draft);
+            draftRef.current = draft;
+            const propsRef = React.useRef(props);
+            propsRef.current = props;
+            const commitValue = (raw) => {
+                const current = propsRef.current;
+                if (raw === null || raw === undefined || String(raw).trim() === "") return null;
+                const n = Number(raw);
+                if (!Number.isFinite(n)) return null;
+                const step = current.step || 1;
+                const bounded = Math.min(current.max, Math.max(current.min, n));
+                const clamped = roundToStep(bounded, step, current.min);
+                if (clamped !== current.value) current.onChange(clamped);
+                return clamped;
+            };
+            React.useEffect(() => () => {
+                // 只在真有变化时写：卸载补交不能变成一次「把现值再写一遍」。
+                commitValue(draftRef.current);
+            }, []);
             const commit = () => {
-                const n = Number(draft);
-                if (!Number.isFinite(n)) { setDraft(String(props.value)); return; }
-                const step = props.step || 1;
-                const bounded = Math.min(props.max, Math.max(props.min, n));
-                const clamped = roundToStep(bounded, step, props.min);
+                const clamped = commitValue(draft);
+                if (clamped === null) { setDraft(String(props.value)); return; }
                 setDraft(String(clamped));
-                if (clamped !== props.value) props.onChange(clamped);
             };
             return h("input", {
                 type: "number",
@@ -1795,7 +1841,10 @@ window.__ModuleLoader__.load({
             return h("div", { style: overlay, "data-dir-browser": "true", "data-dir-mode": mode, onClick: (event) => { if (event.target === event.currentTarget) props.onClose(); } },
                 h("div", { style: panel },
                     h("div", { style: Object.assign({}, rowStyle, { justifyContent: "space-between" }) },
-                        h("div", { style: { fontWeight: 600 } }, mode === "file" ? "选择文件（只识别工作目录或知识库目录里的文件）" : "选择知识库目录"),
+                        h("div", { style: { fontWeight: 600 } },
+                            typeof props.title === "string" && props.title !== ""
+                                ? props.title
+                                : (mode === "file" ? "选择文件（只识别工作目录或知识库目录里的文件）" : "选择知识库目录")),
                         h("button", { type: "button", className: "om-btn", style: S.ghostButton, onClick: props.onClose }, "关闭")),
                     h("div", { style: rowStyle },
                         h("button", { type: "button", className: "om-btn", style: S.ghostButton, "data-dir-up": "true", disabled: state.parent === "", onClick: () => load(state.parent) }, "↑ 上一级"),
@@ -1870,6 +1919,19 @@ window.__ModuleLoader__.load({
                 const next = String(shown).trim();
                 if (next !== String(props.value || "")) save(next);
             };
+            // 同上：切页签 / 关设置不会再触发 blur，卸载前把未提交的路径补交。
+            const dirDraftRef = React.useRef(draft);
+            dirDraftRef.current = draft;
+            const dirPropsRef = React.useRef(props);
+            dirPropsRef.current = props;
+            React.useEffect(() => () => {
+                const current = dirPropsRef.current;
+                const next = String(dirDraftRef.current).trim();
+                if (next !== String(current.value || "")) {
+                    // 卸载时不改本地提示（组件已经不在），只把写入发出去。
+                    Promise.resolve(current.write(current.settingKey, next)).catch(() => {});
+                }
+            }, []);
             const pick = (dir) => {
                 setDraft(dir);
                 save(dir);
@@ -1905,6 +1967,7 @@ window.__ModuleLoader__.load({
                 ),
                 browsing ? h(DirBrowser, {
                     start: String(props.value || ""),
+                    title: props.browserTitle,
                     onPick: pick,
                     onClose: () => setBrowsing(false),
                 }) : null,
@@ -2330,8 +2393,11 @@ window.__ModuleLoader__.load({
                 : entries.reduce((chain, entry) => chain.then(() => scope.set(entry[0], entry[1])), Promise.resolve())));
 
             if (!scope) {
-                return h("div", { style: S.section }, h("div", { style: S.error },
-                    "当前部署没有 configForms 服务，设置页无法读写。"));
+                // 文案由 apply 决定：没有 configForms 服务，与「有服务但不给命名空间」
+                // 是两种故障，原因不同，不能都报成前者。
+                const unavailableMessage = props.unavailableMessage
+                    || "当前部署没有 configForms 服务，设置页无法读写。";
+                return h("div", { style: S.section }, h("div", { style: S.error }, unavailableMessage));
             }
             if (snap === null) {
                 return h("div", { style: S.section }, h("div", { style: S.status }, "正在读取设置…"));
@@ -2376,6 +2442,7 @@ window.__ModuleLoader__.load({
             },
             {
                 id: "openai", label: "OpenAI 兼容（chat/completions）", needsKey: true, keyEnv: "OPENAI_API_KEY",
+                defaultTimeoutMs: 60_000,
                 note: "用 web_search_options 触发联网；端点不支持时工具会明确报「没触发检索」，不会静默返回空。",
                 fields: [
                     ["search.providers.openai.apiKey", "Key", "password"],
@@ -2795,42 +2862,6 @@ window.__ModuleLoader__.load({
         }
 
         /**
-         * 设置页顶部的仪表盘（第八十六轮）。
-         *
-         * 四枚指标卡：总数由外壳算（与分组计数同源），其余三项由页面给
-         * （工具开关 / 联网通道 / 插件，或记忆层 / 范围 / 检索方式）。
-         * 定位时整块隐藏：用户已经在找具体项，不需要再看概览。
-         */
-        function SettingsOverview(props) {
-            const facts = Array.isArray(props.facts) ? props.facts : [];
-            if (facts.length === 0) return null;
-            const tones = [M.business, M.success, M.warn, M.accent];
-            return h("div", { style: S.settingsHero, "data-settings-overview": props.page },
-                h("div", { style: S.heroKicker }, props.kicker || "OFFICE CONTROL"),
-                h("div", { style: S.heroTitle }, props.title || "设置总览"),
-                props.note ? h("div", { style: S.heroNote }, props.note) : null,
-                h("div", { style: S.heroFacts }, facts.map((fact, index) => {
-                    const tone = fact.tone || tones[index % tones.length];
-                    return h("div", {
-                        key: fact.key || String(index),
-                        style: S.heroFact,
-                        "data-settings-fact": fact.key || String(index),
-                    },
-                        h("div", { style: S.heroFactTop },
-                            h("span", { style: Object.assign({}, S.heroFactDot, { background: tone }) }),
-                            h("span", { style: S.heroFactLabel }, fact.label),
-                        ),
-                        h("div", {
-                            style: S.heroFactValue,
-                            "data-settings-fact-value": fact.key || String(index),
-                        }, fact.value),
-                        fact.note ? h("div", { style: S.heroFactNote }, fact.note) : null,
-                    );
-                })),
-            );
-        }
-
-        /**
          * 设置页外壳：定位条 + 各页写好的那一串子元素。
          *
          * 对每个 SettingsGroup 做三件事：数「几项」、按定位结果过滤、把开合状态发下去；
@@ -2875,26 +2906,7 @@ window.__ModuleLoader__.load({
                     children: parts.head.concat(filtered === null ? [] : filtered),
                 }));
             }
-            const overview = props.overview && typeof props.overview === "object" ? props.overview : null;
-            const facts = [];
-            if (overview !== null) {
-                facts.push({ key: "total", label: "设置项", value: total + " 项", note: "本页可调参数" });
-                for (const fact of (Array.isArray(overview.facts) ? overview.facts : [])) {
-                    if (facts.length >= 4) break;
-                    facts.push(fact);
-                }
-            }
             return h("div", { style: S.section },
-                // 概览只在浏览时出现：定位时用户已经在找具体项，整块让位给结果。
-                !view.searching && overview !== null
-                    ? h(SettingsOverview, {
-                        page: props.page,
-                        title: overview.title,
-                        note: overview.note,
-                        kicker: overview.kicker,
-                        facts: facts,
-                    })
-                    : null,
                 h(LocatorBar, { view: view, hits: hits, total: total }),
                 prepared,
             );
@@ -3237,6 +3249,7 @@ window.__ModuleLoader__.load({
         function PresetHome(props) {
             return h(SettingsPanel, {
                 scope: props.scope,
+                unavailableMessage: props.unavailableMessage,
                 render: (state) => h(PresetHomeBody, state),
             });
         }
@@ -3371,20 +3384,21 @@ window.__ModuleLoader__.load({
             const current = settingsTabOf(tab);
             let content = null;
             if (current.id === "overview") {
-                content = h(PresetHome, { scope: props.scope });
+                content = h(PresetHome, { scope: props.scope, unavailableMessage: props.unavailableMessage });
             } else if (current.kind === "office") {
                 content = h(OfficeSettingsSection, {
-                    scope: props.scope, groups: current.groups, page: "office",
-                    hideOverview: true, defaultOpen: true,
+                    scope: props.scope, unavailableMessage: props.unavailableMessage,
+                    groups: current.groups, page: "office", defaultOpen: true,
                 });
             } else if (current.kind === "gallery") {
                 content = h(GallerySettingsSection, {
-                    scope: props.scope, groups: current.groups, page: "gallery",
+                    scope: props.scope, unavailableMessage: props.unavailableMessage,
+                    groups: current.groups, page: "gallery",
                 });
             } else {
                 content = h(MemorySettingsSection, {
-                    scope: props.scope, groups: current.groups, page: "memory",
-                    hideOverview: true, defaultOpen: true,
+                    scope: props.scope, unavailableMessage: props.unavailableMessage,
+                    groups: current.groups, page: "memory", defaultOpen: true,
                 });
             }
             return h("div", { style: S.section, "data-settings-page": "merged" },
@@ -3764,7 +3778,7 @@ window.__ModuleLoader__.load({
                 if (pageGroups.indexOf("plugins") !== -1) loadPreset();
             }, [pageGroups.join(",")]);
 
-            return h(SettingsPanel, { scope: props.scope, render: ({ value, disabled, write, writeError }) => {
+            return h(SettingsPanel, { scope: props.scope, unavailableMessage: props.unavailableMessage, render: ({ value, disabled, write, writeMany, writeError }) => {
             const presetData = preset.data || {};
             const presetRows = Array.isArray(presetData.rows) ? presetData.rows : [];
             const presetBusy = preset.busy !== null;
@@ -3781,7 +3795,13 @@ window.__ModuleLoader__.load({
             const ocr = value.ocr || {};
             const python = value.python || {};
             const av = value.av || {};
+            // 服务端把重叠夹到 min(30, 块秒数 / 2)：等于或超过半块时同一段音频会被
+            // 两块各转一遍。界面直接用同一判据，别让用户看到一个存不进去的上限。
+            const avChunkSeconds = av.chunkSeconds === undefined ? 120 : av.chunkSeconds;
             const subagentModel = value.subagentModel || {};
+            // inherit = 跟随主会话，服务端根本不会看 provider / model；
+            // 这时把两个输入框留在可编辑状态，等于让人填了也不生效。
+            const subagentMode = subagentModel.mode === undefined ? "inherit" : subagentModel.mode;
             // 正在编辑参数的通道：默认跟着「联网通道」走，但允许单独切换 ——
             // 想先把 Tavily 的 Key 填好、但把通道留着 auto 的人不该被迫改通道。
             const paramsChannel = CHANNEL_BY_ID[ui.paramsChannel] !== undefined
@@ -3792,30 +3812,9 @@ window.__ModuleLoader__.load({
             const order = Array.isArray(search.providerOrder) && search.providerOrder.length > 0
                 ? search.providerOrder
                 : CHANNEL_TABLE.map((item) => item.id);
-            const enabledChannels = CHANNEL_TABLE.filter((item) => {
-                const entry = providers[item.id] || {};
-                if (item.needsKey !== true) return true;
-                return String(entry.apiKey || "") !== "" || String(entry.apiKeyEnv || "") !== "";
-            });
-            // 设置页顶部的四枚指标：设置总数由外壳算，这里给另外三项。
-            // 只数布尔型工具开关，避免把带子字段的工具对象也当成「开」。
-            const toolKeys = Object.keys(tools).filter((key) => typeof tools[key] === "boolean");
-            const enabledTools = toolKeys.filter((key) => tools[key] === true).length;
-            const enabledPlugins = presetRows.filter((row) => row.enabled === true).length;
-            const officeOverview = {
-                kicker: "OFFICE CONTROL",
-                title: "办公模式 · 设置总览",
-                note: "常用能力一屏看清；点分组标题展开逐项调整。",
-                facts: [
-                    { key: "tools", label: "启用工具", value: enabledTools + " / " + toolKeys.length, note: "当前打开的办公工具" },
-                    { key: "channels", label: "可用通道", value: enabledChannels.length + " / " + CHANNEL_TABLE.length, note: "填了 Key 的联网通道" },
-                    { key: "plugins", label: "办公插件", value: presetRows.length === 0 ? "—" : enabledPlugins + " / " + presetRows.length, note: "preset 声明的插件行" },
-                ],
-            };
 
             return h(SettingsBody, {
                 page: pageKey, groups: pageGroups,
-                overview: props.hideOverview === true ? null : officeOverview,
                 defaultOpen: props.defaultOpen === true,
             },
                 writeError !== null ? h("div", { key: "error", style: S.error }, writeError) : null,
@@ -3910,16 +3909,22 @@ window.__ModuleLoader__.load({
                             type: "button", className: "om-btn", style: S.button, "data-tools-all": "true",
                             disabled: disabled,
                             onClick: () => {
-                                for (const row of TOOL_ROWS) write("tools." + row.key, true);
-                                patchUi({ toolsHint: "已全部打开。" });
+                                // 一次 setMany 写完八个开关：逐条 write 不 await 会并发撞
+                                // revision，提示语也会在真正落盘前就说「已全部打开」。
+                                patchUi({ toolsHint: "正在写入…" });
+                                Promise.resolve(writeMany(TOOL_ROWS.map((row) => ["tools." + row.key, true]))).then((result) => {
+                                    patchUi({ toolsHint: result && result.ok === false ? "写入失败：" + String(result.error || "设置服务拒绝了这次写入。") : "已全部打开。" });
+                                });
                             },
                         }, "全部打开"),
                         h("button", {
                             type: "button", className: "om-btn", style: S.button, "data-tools-none": "true",
                             disabled: disabled,
                             onClick: () => {
-                                for (const row of TOOL_ROWS) write("tools." + row.key, false);
-                                patchUi({ toolsHint: "已全部关闭（模型面前不再有 office_* 工具）。" });
+                                patchUi({ toolsHint: "正在写入…" });
+                                Promise.resolve(writeMany(TOOL_ROWS.map((row) => ["tools." + row.key, false]))).then((result) => {
+                                    patchUi({ toolsHint: result && result.ok === false ? "写入失败：" + String(result.error || "设置服务拒绝了这次写入。") : "已全部关闭（模型面前不再有 office_* 工具）。" });
+                                });
                             },
                         }, "全部关闭"),
                         ui.toolsHint === null ? null : h("span", { style: S.status }, ui.toolsHint),
@@ -3992,7 +3997,7 @@ window.__ModuleLoader__.load({
                         }),
                         h("div", { style: S.rowNote },
                             search.provider === undefined || search.provider === "auto"
-                                ? "已配置的通道：" + enabledChannels.map((item) => item.label).join("、")
+                                ? "按下面的顺序依次试；没配 Key 的通道会当场失败。"
                                 : "只用这一条。"),
                     ),
                     h(Row, {
@@ -4024,27 +4029,35 @@ window.__ModuleLoader__.load({
                         h("div", { style: S.rowNote }, paramsMeta.note),
                         paramsMeta.fields.length === 0
                             ? h("div", { style: S.rowNote }, "这条通道没有参数要填 —— 它在就用。")
-                            : h(Row, {
-                                label: paramsMeta.needsKey ? "通道 Key" : "通道参数",
-                                note: paramsMeta.needsKey
-                                    ? "可直接粘 Key，也可只填环境变量名。"
-                                    : "这条通道只需填地址。",
+                            : null,
+                        // Key 与 OCR / embedding 同一口径：服务端把它标成 role('secret')，
+                        // 远程读时宿主会删掉这个字段，界面拿不到已存的值，所以密码框永远
+                        // 从空开始、只写不读。空输入不写（set 是覆盖语义，写空会抹掉 Key）。
+                        paramsMeta.needsKey
+                            ? h(Row, {
+                                label: "通道 Key",
+                                note: "只写不读，留空不改；也可以只填下面的环境变量名。",
                                 first: true,
                             },
                                 h("input", {
                                     type: "password",
-                                    defaultValue: String(paramsValue.apiKey || ""),
-                                    disabled: disabled || !paramsMeta.needsKey,
-                                    placeholder: paramsMeta.needsKey ? "粘 Key（留空则用环境变量）" : "不需要 Key",
+                                    defaultValue: "",
+                                    disabled: disabled,
+                                    placeholder: "粘 Key（留空 = 不改动已存的 / 用环境变量）",
+                                    autoComplete: "new-password",
+                                    spellCheck: false,
                                     "data-channel-key": paramsChannel,
                                     onBlur: (event) => {
-                                        const next = String(event.target.value || "").trim();
-                                        if (next !== String(paramsValue.apiKey || "")) write("search.providers." + paramsChannel + ".apiKey", next);
+                                        const target = event.target;
+                                        const next = String(target.value || "").trim();
+                                        target.value = "";
+                                        if (next !== "") write("search.providers." + paramsChannel + ".apiKey", next);
                                     },
                                     onKeyDown: (event) => { if (event.key === "Enter") event.target.blur(); },
                                     style: Object.assign({}, S.input, { width: "260px", textAlign: "left" }),
                                 }),
-                            ),
+                            )
+                            : null,
                     ),
                     h(Fold, {
                         name: "search-advanced",
@@ -4055,13 +4068,15 @@ window.__ModuleLoader__.load({
                     },
                         h("div", { style: S.groupNote },
                             "只影响当前通道；取正文上限与通道无关。"),
-                        paramsMeta.fields.map(([path, label, kind], index) => {
+                        // Key 已在上面的只写密码框里处理，这里不再重复画一行明文回填框。
+                        paramsMeta.fields.filter(([path]) => path.split(".").pop() !== "apiKey").map(([path, label, kind], index) => {
                             const key = path.split(".").pop();
                             const current = paramsValue[key];
                             return h(Row, { key: path, label: label, note: path, first: index === 0 },
                                 kind === "number"
                                     ? h(NumberField, {
-                                        value: Number.isFinite(current) ? current : 30_000,
+                                        // openai 通道 schema 默认 60 秒，其余 30 秒；缺失时别再统一显示 30 秒。
+                                        value: Number.isFinite(current) ? current : (paramsMeta.defaultTimeoutMs || 30_000),
                                         min: 5000, max: 300000, step: 5000, disabled: disabled,
                                         onChange: (next) => write(path, next),
                                     })
@@ -4128,7 +4143,9 @@ window.__ModuleLoader__.load({
                                     const index = list.indexOf(item.id);
                                     if (next && index === -1) list.push(item.id);
                                     if (!next && index !== -1) list.splice(index, 1);
-                                    write("search.providerOrder", list.length === 0 ? ["seam"] : list);
+                                    // 空数组 = 用默认顺序（服务端 resolveProviderOrder 的语义）。
+                                    // 不要偷偷塞 ["seam"]：那会把「删空 = 回默认」变成「只用宿主接缝」。
+                                    write("search.providerOrder", list);
                                 },
                             });
                         })),
@@ -4250,14 +4267,15 @@ window.__ModuleLoader__.load({
                         }),
                         h("span", { style: S.unit }, "个"),
                     ),
-                    h(Row, { label: "结果目录", note: "检索提纲与结果文件的存放位置（相对会话工作目录）" },
+                    h(Row, { label: "结果目录", note: "检索提纲与结果文件的存放位置（相对会话工作目录）；留空 = .office/search。" },
                         h("input", {
                             type: "text",
                             defaultValue: search.outputDir,
                             disabled: disabled,
+                            placeholder: "留空 = .office/search",
                             onBlur: (event) => {
                                 const next = String(event.target.value || "").trim();
-                                if (next !== "" && next !== search.outputDir) write("search.outputDir", next);
+                                if (next !== search.outputDir) write("search.outputDir", next);
                             },
                             onKeyDown: (event) => { if (event.key === "Enter") event.target.blur(); },
                             style: Object.assign({}, S.input, { width: "200px", textAlign: "left" }),
@@ -4277,17 +4295,20 @@ window.__ModuleLoader__.load({
                         "检索子代理用哪个模型。只影响后台派工，不影响主对话。"),
                     h(Row, { label: "模型路由", note: "inherit = 跟随主会话；fixed = 用下面指定的模型", first: true },
                         h(Select, {
-                            value: subagentModel.mode === undefined ? "inherit" : subagentModel.mode,
+                            value: subagentMode,
                             disabled: disabled,
                             options: SUBAGENT_MODEL_MODE_OPTIONS,
                             onChange: (next) => write("subagentModel.mode", next),
                         }),
                     ),
-                    h(Row, { label: "Provider 路由名", note: "留空 = 只覆盖 model。" },
+                    h(Row, {
+                        label: "Provider 路由名",
+                        note: subagentMode === "fixed" ? "留空 = 只覆盖 model。" : "跟随主会话，这一项不生效；切到 fixed 才能填。",
+                    },
                         h("input", {
                             type: "text",
                             defaultValue: subagentModel.provider,
-                            disabled: disabled,
+                            disabled: disabled || subagentMode !== "fixed",
                             placeholder: "留空 = 不覆盖",
                             onBlur: (event) => {
                                 const next = String(event.target.value || "").trim();
@@ -4297,11 +4318,14 @@ window.__ModuleLoader__.load({
                             style: Object.assign({}, S.input, { width: "200px", textAlign: "left" }),
                         }),
                     ),
-                    h(Row, { label: "模型 id", note: "留空 = 跟随；写错会在派工时明确报错。" },
+                    h(Row, {
+                        label: "模型 id",
+                        note: subagentMode === "fixed" ? "留空 = 跟随；写错会在派工时明确报错。" : "跟随主会话，这一项不生效；切到 fixed 才能填。",
+                    },
                         h("input", {
                             type: "text",
                             defaultValue: subagentModel.model,
-                            disabled: disabled,
+                            disabled: disabled || subagentMode !== "fixed",
                             placeholder: "留空 = 不覆盖",
                             onBlur: (event) => {
                                 const next = String(event.target.value || "").trim();
@@ -4338,14 +4362,15 @@ window.__ModuleLoader__.load({
                         }),
                         h("span", { style: S.unit }, "字"),
                     ),
-                    h(Row, { label: "缓存目录", note: "中间产物目录，按存活时间清理。" },
+                    h(Row, { label: "缓存目录", note: "中间产物目录，按存活时间清理；留空 = 默认缓存目录。" },
                         h("input", {
                             type: "text",
                             defaultValue: documents.cacheDir,
                             disabled: disabled,
+                            placeholder: "留空 = 默认缓存目录",
                             onBlur: (event) => {
                                 const next = String(event.target.value || "").trim();
-                                if (next !== "" && next !== documents.cacheDir) write("documents.cacheDir", next);
+                                if (next !== documents.cacheDir) write("documents.cacheDir", next);
                             },
                             onKeyDown: (event) => { if (event.key === "Enter") event.target.blur(); },
                             style: Object.assign({}, S.input, { width: "200px", textAlign: "left" }),
@@ -4699,10 +4724,13 @@ window.__ModuleLoader__.load({
                         }),
                         h("span", { style: S.unit }, "秒"),
                     ),
-                    h(Row, { label: "块间重叠", note: "相邻块重叠；默认 0.5 秒，上限半块。" },
+                    h(Row, {
+                        label: "块间重叠",
+                        note: "相邻块重叠；默认 0.5 秒，上限半块（当前 " + Math.min(30, avChunkSeconds / 2) + " 秒）。",
+                    },
                         h(NumberField, {
                             value: av.overlapSeconds === undefined ? 0.5 : av.overlapSeconds,
-                            min: 0, max: 30, step: 0.5, disabled: disabled,
+                            min: 0, max: Math.min(30, avChunkSeconds / 2), step: 0.5, disabled: disabled,
                             onChange: (next) => write("av.overlapSeconds", next),
                         }),
                         h("span", { style: S.unit }, "秒"),
@@ -5234,7 +5262,7 @@ window.__ModuleLoader__.load({
         function GallerySettingsSection(props) {
             const pageGroups = Array.isArray(props.groups) ? props.groups : GALLERY_GROUP_IDS;
             const pageKey = typeof props.page === "string" ? props.page : "gallery";
-            return h(SettingsPanel, { scope: props.scope, render: ({ value, disabled, write, writeMany }) => {
+            return h(SettingsPanel, { scope: props.scope, unavailableMessage: props.unavailableMessage, render: ({ value, disabled, write, writeMany }) => {
                 const gallery = value.gallery || {};
                 const vision = gallery.vision || {};
                 const image = gallery.imageEmbedding || {};
@@ -5252,14 +5280,20 @@ window.__ModuleLoader__.load({
                     onKeyDown: (event) => { if (event.key === "Enter") event.target.blur(); },
                     style: Object.assign({}, S.input, { width: width, textAlign: "left" }),
                 }, marker ? { [marker]: "true" } : {}));
-                const secret = (path, current, width, placeholder, marker) => h("input", Object.assign({
+                // 与 OCR / 通道 Key 同一口径：secret 字段远程读时被宿主物理删掉，
+                // 界面拿不到已存值，所以永远空起步、只写不读，提交后立刻清空输入框。
+                const secret = (path, width, placeholder, marker) => h("input", Object.assign({
                     type: "password",
-                    defaultValue: current,
+                    defaultValue: "",
                     disabled: disabled,
                     placeholder: placeholder || "",
+                    autoComplete: "new-password",
+                    spellCheck: false,
                     onBlur: (event) => {
-                        const next = String(event.target.value || "").trim();
-                        if (next !== current) write(path, next);
+                        const target = event.target;
+                        const next = String(target.value || "").trim();
+                        target.value = "";
+                        if (next !== "") write(path, next);
                     },
                     onKeyDown: (event) => { if (event.key === "Enter") event.target.blur(); },
                     style: Object.assign({}, S.input, { width: width, textAlign: "left" }),
@@ -5267,7 +5301,6 @@ window.__ModuleLoader__.load({
                 return h(SettingsBody, {
                     page: pageKey,
                     groups: pageGroups,
-                    overview: null,
                     defaultOpen: true,
                 },
                     h(SettingsGroup, { key: "gallery", id: "gallery" },
@@ -5309,16 +5342,16 @@ window.__ModuleLoader__.load({
                                         h(Row, { key: "gallery-vision-key-env", label: "视觉 Key 环境变量", note: "取 Key 的环境变量名；和下面的 Key 都没有时明确报未配置。" },
                                             text("gallery.vision.apiKeyEnv", vision.apiKeyEnv, "220px", "VISION_API_KEY", "data-gallery-vision-key-env")),
                                         h(Row, { key: "gallery-vision-key", label: "视觉 Key", note: "一般留空用环境变量；只用于请求，不会写进回执。" },
-                                            secret("gallery.vision.apiKey", vision.apiKey, "220px", "sk-…", "data-gallery-vision-key")),
+                                            secret("gallery.vision.apiKey", "220px", "sk-…（留空 = 不改动已存的）", "data-gallery-vision-key")),
                                     ],
-                                channel === "off" ? null : h(Row, { label: "输出上限", note: "单次描述最多多少 token。" },
+                                channel === "off" ? null : h(Row, { key: "gallery-vision-max-tokens", label: "输出上限", note: "单次描述最多多少 token。" },
                                     h(NumberField, {
                                         value: vision.maxTokens === undefined ? 900 : vision.maxTokens,
                                         min: 200, max: 2000, step: 100, disabled: disabled,
                                         onChange: (next) => write("gallery.vision.maxTokens", next),
                                     }),
                                 ),
-                                channel === "off" ? null : h(Row, { label: "单次超时", note: "超时按失败回执，不写占位描述。" },
+                                channel === "off" ? null : h(Row, { key: "gallery-vision-timeout", label: "单次超时", note: "超时按失败回执，不写占位描述。" },
                                     h(NumberField, {
                                         value: vision.timeoutMs === undefined ? 60000 : vision.timeoutMs,
                                         min: 5000, max: 180000, step: 1000, disabled: disabled,
@@ -5326,7 +5359,7 @@ window.__ModuleLoader__.load({
                                     }),
                                     h("span", { style: S.unit }, "毫秒"),
                                 ),
-                                channel === "off" ? null : h(Row, { label: "描述语言", note: "只影响模型写出的描述文字。" },
+                                channel === "off" ? null : h(Row, { key: "gallery-vision-language", label: "描述语言", note: "只影响模型写出的描述文字。" },
                                     h(Select, {
                                         value: vision.language === "en" ? "en" : "zh",
                                         disabled: disabled,
@@ -5368,7 +5401,7 @@ window.__ModuleLoader__.load({
                                 h(Row, { label: "向量 Key 环境变量", note: "取 Key 的环境变量名；自建端点通常不需要。" },
                                     text("gallery.imageEmbedding.apiKeyEnv", image.apiKeyEnv, "220px", "VOYAGE_API_KEY", "data-gallery-image-key-env")),
                                 h(Row, { label: "向量 Key", note: "一般留空用环境变量；只用于请求。" },
-                                    secret("gallery.imageEmbedding.apiKey", image.apiKey, "220px", "sk-…", "data-gallery-image-key")),
+                                    secret("gallery.imageEmbedding.apiKey", "220px", "sk-…（留空 = 不改动已存的）", "data-gallery-image-key")),
                                 h(Row, { label: "期望维度", note: "0 = 用模型默认；与文本向量不一致时明确报维度不匹配。" },
                                     h(NumberField, {
                                         value: image.dimensions === undefined ? 0 : image.dimensions,
@@ -5400,7 +5433,7 @@ window.__ModuleLoader__.load({
         function MemorySettingsSection(props) {
             const pageGroups = Array.isArray(props.groups) ? props.groups : MEMORY_GROUP_IDS;
             const pageKey = typeof props.page === "string" ? props.page : "memory";
-            return h(SettingsPanel, { scope: props.scope, render: ({ value, disabled, write, writeMany, writeError }) => {
+            return h(SettingsPanel, { scope: props.scope, unavailableMessage: props.unavailableMessage, render: ({ value, disabled, write, writeMany, writeError }) => {
             const memory = value.memory || {};
             // 三个嵌套组各自取出来：它们不是扁平键，写回也必须用点号路径
             // （write("memory.layers.hot", …)），所以读的时候也要走同一层。
@@ -5431,25 +5464,10 @@ window.__ModuleLoader__.load({
             const annParamsDisabled = annDisabled || !annOn;
             const llmMode = settingText(llm.mode) || "off";
             const layerNote = "热记忆常驻，台账按次登记，归档只读。";
-            // 仪表盘：数字都从设置值里现算，不写死 —— 改了下拉/开关，顶部跟着变。
-            const layerOn = LAYER_ROWS.filter((row) => layers[row.key] !== false).length;
-            const scopeText = memory.scope === "global" ? "全局共用"
-                : (memory.scope === "both" ? "全局 + 工作区" : "工作区");
             const retrieval = retrievalStatusOf(memory, embedding, local, selector);
-            const memoryOverview = {
-                kicker: "MEMORY CONTROL",
-                title: "记忆系统 · 设置总览",
-                note: "三层记忆、知识库与检索策略共用一套参数；下面是分组卡片。",
-                facts: [
-                    { key: "layers", label: "开启的层", value: layerOn + " / " + LAYER_ROWS.length, note: "热记忆 / 台账 / 归档" },
-                    { key: "scope", label: "记忆范围", value: scopeText, note: "跨项目层的落点" },
-                    { key: "retrieval", label: "检索方式", value: retrieval.value, note: retrieval.note },
-                ],
-            };
 
             return h(SettingsBody, {
                 page: pageKey, groups: pageGroups,
-                overview: props.hideOverview === true ? null : memoryOverview,
                 defaultOpen: props.defaultOpen === true,
             },
                 writeError !== null ? h("div", { key: "error", style: S.error }, writeError) : null,
@@ -5467,14 +5485,15 @@ window.__ModuleLoader__.load({
                             onChange: (next) => write("memory.enabled", next),
                         }),
                     ),
-                    h(Row, { label: "记忆目录", note: "换目录就是换一套记忆。" },
+                    h(Row, { label: "记忆目录", note: "换目录就是换一套记忆；留空 = .office/memory。" },
                         h("input", {
                             type: "text",
                             defaultValue: memory.dir,
                             disabled: disabled,
+                            placeholder: "留空 = .office/memory",
                             onBlur: (event) => {
                                 const next = String(event.target.value || "").trim();
-                                if (next !== "" && next !== memory.dir) write("memory.dir", next);
+                                if (next !== memory.dir) write("memory.dir", next);
                             },
                             onKeyDown: (event) => { if (event.key === "Enter") event.target.blur(); },
                             style: Object.assign({}, S.input, { width: "200px", textAlign: "left" }),
@@ -5568,6 +5587,7 @@ window.__ModuleLoader__.load({
                         pickName: "data-gallery-dir-pick",
                         blankText: "知识库目录旁的 gallery",
                         label: "图库目录",
+                        browserTitle: "选择图库目录",
                         note: "留空 = 知识库目录旁的 gallery。",
                         placeholder: "留空 = 知识库目录旁的 gallery",
                         first: false,
@@ -5671,6 +5691,14 @@ window.__ModuleLoader__.load({
                                 ? "当前通道是" + embeddingModeText + "：本地参数不生效，切到 auto / local 后可编辑。"
                                 : "本地推理未开启：先勾选上面的「本地推理服务」再调这些参数。")
                             : null,
+                        h(Row, { label: "推理后端", note: "auto：标准 BERT 用 NumPy（启动约 1–1.5 秒、约 125MB，单条慢 2–7 倍）；其它模型自动退回 torch。" },
+                            h(Select, {
+                                value: local.backend === undefined ? "auto" : local.backend,
+                                disabled: localParamsDisabled,
+                                options: LOCAL_BACKEND_OPTIONS,
+                                onChange: (next) => write("memory.embedding.local.backend", next),
+                            }),
+                        ),
                         h(Row, { label: "本地模型目录", note: "留空 = <知识库目录>/models/bge-small-zh-v1.5；要有模型与 tokenizer。" },
                             h("input", {
                                 type: "text",
@@ -5723,7 +5751,7 @@ window.__ModuleLoader__.load({
                         ),
                         h(Row, { label: "启动超时", note: "这么久没就绪就判失败。" },
                             h(NumberField, {
-                                value: local.startupTimeoutMs === undefined ? 60000 : local.startupTimeoutMs,
+                                value: local.startupTimeoutMs === undefined ? 180000 : local.startupTimeoutMs,
                                 min: 5000, max: 300000, step: 1000, disabled: localParamsDisabled,
                                 onChange: (next) => write("memory.embedding.local.startupTimeoutMs", next),
                             }),
@@ -5974,12 +6002,8 @@ window.__ModuleLoader__.load({
                                 h(Row, { label: "输出上限", note: "单次输出 token 上限。" },
                                     h(NumberField, { value: llm.maxOutputTokens === undefined ? 1500 : llm.maxOutputTokens, min: 200, max: 8000, step: 100, disabled: disabled, onChange: (next) => write("memory.llm.maxOutputTokens", next) }),
                                 ),
-                                h(Row, { label: "单次最多调用", note: "到顶暂停并保留进度。" },
-                                    h(NumberField, { value: llm.maxCallsPerRun === undefined ? 20 : llm.maxCallsPerRun, min: 1, max: 100, step: 1, disabled: disabled, onChange: (next) => write("memory.llm.maxCallsPerRun", next) }),
-                                    h("span", { style: S.unit }, "次"),
-                                ),
-                                h(Row, { label: "总预算", note: "超出直接拒绝，不会先烧钱。" },
-                                    h(NumberField, { value: llm.maxCalls === undefined ? 400 : llm.maxCalls, min: 1, max: 5000, step: 1, disabled: disabled, onChange: (next) => write("memory.llm.maxCalls", next) }),
+                                h(Row, { label: "单次最多调用", note: "到顶暂停并保留进度；0 = 一次跑完。" },
+                                    h(NumberField, { value: llm.maxCallsPerRun === undefined ? 0 : llm.maxCallsPerRun, min: 0, max: 100, step: 1, disabled: disabled, onChange: (next) => write("memory.llm.maxCallsPerRun", next) }),
                                     h("span", { style: S.unit }, "次"),
                                 ),
                                 h(Row, { label: "块上限", note: "超过再按小节切。" },
@@ -6975,6 +6999,187 @@ window.__ModuleLoader__.load({
          */
         const useNoSessions = () => undefined;
 
+        /**
+         * 离开面板不丢现场（第一百一十五轮，第一百一十七轮补全）。
+         *
+         * 面板是会话页签里的一格，切到别的页签会卸载整个组件。最早只把「上传」六项
+         * 抬到模块级，结果用户切回来发现：预览卡还在，但模型的勾选、文件夹、排序、
+         * 块选择全丢了；页面刷新则连预览卡一起丢。这里按会话分桶，把「上传现场 +
+         * 界面选择」都放进同一个现场，并写一份到 sessionStorage：
+         *
+         * - 切页签 / 开会话回来：模块级对象直接接回（含正文引用）。
+         * - 页面刷新：从 sessionStorage 恢复。正文只存小的（分片 PDF 有服务端 token，
+         *   能完整恢复；8 MB 以上的 base64 不落盘），恢复不了正文的卡会被移除并写明
+         *   原因，而不是留一张点了就失败的卡。
+         */
+        const KB_SESSION_STORAGE_PREFIX = "dsh-office-mode.kb-session.v1:";
+        // 要跨卸载 / 刷新保留的字段：上传现场 + 用户在这一页里的选择。
+        const KB_SESSION_FIELDS = [
+            "kbPreviews", "kbEstimate", "kbPaused", "kbUploadNote",
+            "kbAi", "kbAiModel", "kbRecursive", "kbSelected", "kbSelectedKey",
+            "kbFolder", "kbMode", "kbSort", "kbSortDir", "kbView",
+            // 识别结果也留：一次 OCR 是按页计费的，切走就丢等于白花钱。
+            "ocr",
+        ];
+        const KB_SESSION_MAX_BYTES = 4 * 1024 * 1024;
+        const KB_SESSIONS = new Map();
+
+        function kbSessionStorage() {
+            try {
+                if (typeof window !== "undefined" && window && window.sessionStorage
+                    && typeof window.sessionStorage.getItem === "function") {
+                    return window.sessionStorage;
+                }
+            } catch (error) { /* 隐私模式 / 未注入：只用内存 */ }
+            return null;
+        }
+        function kbSessionStorageKey(sessionKey) {
+            return KB_SESSION_STORAGE_PREFIX + String(sessionKey || "default");
+        }
+        function kbSessionEmpty() {
+            return {
+                values: {
+                    kbPreviews: [], kbEstimate: null, kbPaused: null, kbUploadNote: "",
+                    kbUploading: "", kbProgress: null,
+                    kbAi: false, kbAiModel: "", kbRecursive: false,
+                    kbSelected: {}, kbSelectedKey: "", kbFolder: "", kbMode: "docs",
+                    kbSort: "name", kbSortDir: "asc", kbView: "details", ocr: null,
+                },
+                data: {},                       // 正文（key → base64 / {text,ocr} / {stage} / {file}）
+                pendingRef: { current: null },  // 续跑任务（含正文）
+                apply: null,                    // 重新挂载后的组件登记在这里
+            };
+        }
+        /** 刷新后恢复：只认还能拿到正文的预览卡，拿不到的移除并写清原因。 */
+        function kbHydrateSession(sessionKey) {
+            const session = kbSessionEmpty();
+            const storage = kbSessionStorage();
+            if (storage === null) return session;
+            let raw = null;
+            try { raw = storage.getItem(kbSessionStorageKey(sessionKey)); } catch (error) { return session; }
+            if (typeof raw !== "string" || raw === "") return session;
+            let saved = null;
+            try { saved = JSON.parse(raw); } catch (error) { return session; }
+            if (saved === null || typeof saved !== "object") return session;
+            const values = saved.values && typeof saved.values === "object" ? saved.values : null;
+            if (values === null) return session;
+            for (const field of KB_SESSION_FIELDS) {
+                if (Object.prototype.hasOwnProperty.call(values, field)) session.values[field] = values[field];
+            }
+            // 识别结果：只留文字与少量元数据；pages 与 text 重复，不落盘。
+            const savedOcr = session.values.ocr;
+            if (savedOcr === null || typeof savedOcr !== "object") session.values.ocr = null;
+            else {
+                const ocrText = typeof savedOcr.text === "string" ? savedOcr.text : "";
+                if (ocrText.length > 2 * 1024 * 1024) session.values.ocr = null;
+                else {
+                    session.values.ocr = Object.assign({}, savedOcr, {
+                        loading: false,
+                        error: typeof savedOcr.error === "string" ? savedOcr.error : "",
+                    });
+                    delete session.values.ocr.pages;
+                    if (savedOcr.loading === true && ocrText === "" && session.values.ocr.error === "") {
+                        session.values.ocr.error = "识别过程中页面被刷新了，这次结果没有保留：请重新识别。";
+                    }
+                }
+            }
+            const bodies = saved.bodies && typeof saved.bodies === "object" ? saved.bodies : {};
+            const previews = Array.isArray(session.values.kbPreviews) ? session.values.kbPreviews : [];
+            const kept = [];
+            let lost = 0;
+            for (const item of previews) {
+                if (item === null || typeof item !== "object") continue;
+                const key = String(item.key || "");
+                if (key === "") continue;
+                if (Object.prototype.hasOwnProperty.call(bodies, key)) {
+                    session.data[key] = bodies[key];
+                    kept.push(item);
+                    continue;
+                }
+                // 分片 PDF：正文在服务端，按 token 重新接上，不占浏览器存储。
+                if (String(item.stageToken || "") !== "") {
+                    session.data[key] = { stage: { token: String(item.stageToken), index: Number(item.partIndex) || 0 } };
+                    kept.push(item);
+                    continue;
+                }
+                lost += 1;
+            }
+            session.values.kbPreviews = kept;
+            // 刷新后没有在途请求：进度条与「正在上传」不能接着上一页的。
+            session.values.kbUploading = "";
+            session.values.kbProgress = null;
+            const pending = saved.pending && typeof saved.pending === "object" ? saved.pending : null;
+            session.pendingRef.current = pending;
+            if (session.values.kbPaused !== null && typeof session.values.kbPaused === "object" && pending === null) {
+                session.values.kbPaused = null;
+                session.values.kbUploadNote = "上次暂停的入库任务在刷新后不能续跑（正文没保留），请重新添加文件。";
+            }
+            if (lost > 0) {
+                session.values.kbEstimate = null;
+                session.values.kbUploadNote = "刷新后有 " + String(lost)
+                    + " 份待入库文件的正文没能保留（浏览器不保存大文件内容），已从列表移除；需要的话请重新添加。";
+            }
+            return session;
+        }
+        function kbSessionOf(sessionKey) {
+            const key = String(sessionKey || "default");
+            let session = KB_SESSIONS.get(key);
+            if (session === undefined) {
+                session = kbHydrateSession(key);
+                KB_SESSIONS.set(key, session);
+            }
+            return session;
+        }
+        /** 把现场写进 sessionStorage。正文按大小取舍，超配额时退成「只存界面态」。 */
+        function kbSaveSession(session, sessionKey) {
+            const storage = kbSessionStorage();
+            if (storage === null) return;
+            const values = {};
+            for (const field of KB_SESSION_FIELDS) {
+                if (session.values[field] !== undefined) values[field] = session.values[field];
+            }
+            if (values.ocr && typeof values.ocr === "object") {
+                const ocrText = typeof values.ocr.text === "string" ? values.ocr.text : "";
+                if (ocrText.length > 2 * 1024 * 1024) values.ocr = null;
+                else {
+                    values.ocr = Object.assign({}, values.ocr, { loading: false });
+                    delete values.ocr.pages;
+                }
+            }
+            const bodies = {};
+            let bodyBytes = 0;
+            const previews = Array.isArray(values.kbPreviews) ? values.kbPreviews : [];
+            for (const item of previews) {
+                const key = item && typeof item === "object" ? String(item.key || "") : "";
+                if (key === "") continue;
+                const body = session.data[key];
+                let serializable = null;
+                if (typeof body === "string" && body.length <= 512 * 1024) serializable = body;
+                else if (body && typeof body === "object" && typeof body.text === "string"
+                    && body.stage === undefined && body.file === undefined
+                    && body.text.length <= 2 * 1024 * 1024) {
+                    serializable = { text: body.text, ocr: body.ocr === true };
+                }
+                if (serializable === null) continue;
+                const size = typeof serializable === "string" ? serializable.length : serializable.text.length;
+                if (bodyBytes + size > KB_SESSION_MAX_BYTES) continue;
+                bodies[key] = serializable;
+                bodyBytes += size;
+            }
+            const pending = session.pendingRef.current;
+            let pendingOut = null;
+            try {
+                if (pending !== null && typeof pending === "object" && JSON.stringify(pending).length <= 512 * 1024) {
+                    pendingOut = pending;
+                }
+            } catch (error) { pendingOut = null; }
+            let payload = JSON.stringify({ version: 1, values: values, bodies: bodies, pending: pendingOut });
+            if (payload.length > KB_SESSION_MAX_BYTES) {
+                payload = JSON.stringify({ version: 1, values: values, bodies: {}, pending: pendingOut });
+            }
+            try { storage.setItem(kbSessionStorageKey(sessionKey), payload); } catch (error) { /* 配额满：本次不落盘 */ }
+        }
+
         function MemoryBrowserPanel(props) {
             /** 客户端 layout 服务（可选）：待办指令上的「切到会话」用它切主面板。 */
             const layout = props && props.layout ? props.layout : null;
@@ -7016,6 +7221,11 @@ window.__ModuleLoader__.load({
             ));
             /** `""` = 这个部署/这一刻给不出当前工作区 → 由宿主挑默认根。 */
             const bootCwd = typeof sessionCwdRaw === "string" ? sessionCwdRaw : "";
+            /** 现场按会话分桶：同一个页面里换会话，不会把别人正在传的文件带过去。 */
+            const kbSessionKey = typeof props.sessionId === "string" && props.sessionId !== ""
+                ? "session:" + props.sessionId
+                : "default";
+            const kbSession = kbSessionOf(kbSessionKey);
             const [state, setState] = React.useState({
                 loading: true, error: null, data: null,
                 tab: "hot", hotScope: "preference", cwd: "", query: "", applied: "",
@@ -7026,13 +7236,14 @@ window.__ModuleLoader__.load({
                 // 检索是后端 kbSearch 的 BM25 结果，块清单走 kbDoc，正文走 kbRead。
                 kbMode: "docs", kbQuery: "", appliedKb: "",
                 // 文件识别（OCR）：本地目录浏览器选文件 → POST /office-memory/ocr → 结果面板。
-                ocrBrowsing: false, ocr: null,
+                ocrBrowsing: false, ocr: kbSession.values.ocr,
                 // 知识库的虚拟文件夹（第八十四轮）：空串 = 根。左树换层只影响列出的文档
                 // 与检索范围，不改变来源筛选；来源与文件夹是两个正交的维度。
-                kbFolder: "", kbRecursive: false, kbClosed: {},
+                kbFolder: kbSession.values.kbFolder, kbRecursive: kbSession.values.kbRecursive, kbClosed: {},
                 // Windows 11 资源管理器式状态：排序、视图、选中行、后退栈。
                 // 选中只是界面态，不写回服务端；双击才进入目录 / 打开文档。
-                kbSort: "name", kbSortDir: "asc", kbView: "details", kbSelectedKey: "", kbBack: [],
+                kbSort: kbSession.values.kbSort, kbSortDir: kbSession.values.kbSortDir, kbView: kbSession.values.kbView,
+                kbSelectedKey: kbSession.values.kbSelectedKey, kbBack: [],
                 // 「新建文件夹」的行内草稿：null = 收起，字符串 = 正在输入的名字。
                 // 只活在面板里，点「新建」才 POST；成功后进入新目录，失败保留草稿。
                 kbNewFolder: null,
@@ -7044,21 +7255,28 @@ window.__ModuleLoader__.load({
                 // 服务端真分页（第九十五轮）：offset/limit 是这一页的窗口，服务端按
                 // 全量清单排序后切片，前端不再自己截断。kbPreviews 是「先预览、
                 // 再显式入库」的待确认清单：正文只留在内存 ref 里，不落盘、不调模型。
-                kbOffset: 0, kbLimit: LIST_PAGE, kbPreviews: [],
+                kbOffset: 0, kbLimit: LIST_PAGE, kbPreviews: kbSession.values.kbPreviews,
                 // 模型增强入库：勾选才把原文发给模型；模型默认取设置里的值，
                 // 用户可在真实宿主模型清单里换一个。未就绪时复选框置灰并给原因。
-                kbAi: false, kbAiModel: "", kbAiCatalog: null, kbAiLoading: false,
-                kbUploadNote: "",
+                kbAi: kbSession.values.kbAi, kbAiModel: kbSession.values.kbAiModel, kbAiCatalog: null, kbAiLoading: false,
+                kbUploading: kbSession.values.kbUploading,
+                kbUploadNote: kbSession.values.kbUploadNote,
                 // 流式进度（第一百一十轮）：只描述当前这一次上传，收尾/失败都清空。
-                kbProgress: null,
+                kbProgress: kbSession.values.kbProgress,
                 // AI 入库先预估、再确认、可暂停续跑：预估结果与暂停回执都留在面板上，
                 // 用户看得到「要调几次、超没超预算」，而不是点完才在回执里发现。
-                kbEstimate: null, kbPaused: null,
+                kbEstimate: kbSession.values.kbEstimate, kbPaused: kbSession.values.kbPaused,
                 kbDoc: "", kbChunk: "",
+                // 块清单的折叠与分页（第一百二十轮）：默认展开、每页 20 块，
+                // 折叠只藏清单，选择栏与摘要/对比结果仍留着。
+                kbChunksOpen: true, kbChunkPage: 1, kbChunkPageSize: KB_CHUNK_PAGE_DEFAULT,
                 // 第八十五轮：可编辑。editor 是一份草稿（不落盘），saving/actionError
                 // 只服务当前这次写入。知识库的块选择与摘要草稿也放在这一层。
                 editor: null, saving: false, actionError: "",
-                kbSelected: {}, kbSummary: null, kbRelated: "", kbSummaries: false,
+                kbSelected: kbSession.values.kbSelected, kbSummary: null, kbRelated: "", kbSummaries: false,
+                // 两块相似度（第一百一十三轮）：{ loading, a, b, lexical, vector, error }。
+                // 只在用户点「测相似度」时才算，不跟着选择态自动发请求。
+                kbCompare: null,
                 // 摘要块分页：与文档清单分开，默认每页 10 条。
                 kbSummaryOffset: 0, kbSummaryLimit: 10,
                 // 悬停态放在面板这一层：卡片与页签都只是它的渲染结果，
@@ -7098,6 +7316,9 @@ window.__ModuleLoader__.load({
                 galleryFolder: "", galleryFolderName: "", galleryFolderNewOpen: false,
                 galleryFolderEdit: "", galleryFolderEditValue: "", galleryFolderRemoveConfirm: false,
                 galleryTags: "", gallerySort: "added", gallerySortDir: "desc",
+                // 分页：offset 是服务端返回的生效值（删掉末页最后一张时会回拉），
+                // limit 只在本面板里选，默认 48 张一页。
+                galleryOffset: 0, galleryLimit: GALLERY_PAGE_DEFAULT,
                 galleryImageSearch: false, galleryAllowUpload: false,
                 // 文字搜索默认只走本地词法 / 文本向量；云端图文对齐（把搜索词发给
                 // 多模态端点）要用户在这里显式勾选，请求才带 allowUpload=true。
@@ -7111,8 +7332,9 @@ window.__ModuleLoader__.load({
             // 记忆快照请求号：输入检索词时每一键都可能发一次请求，只让**最新**
             // 那一次落状态；否则慢请求后到会把新结果盖成旧结果（闪回）。
             const kbViewSeq = React.useRef(0);
-            // 预览正文只放 ref：base64 塞进 state 会让整棵面板跟着重渲染。
-            const kbPreviewDataRef = React.useRef({});
+            // 预览正文只放 ref：base64 塞进 state 会让整棵面板跟着重渲染；
+            // 正文与「上传现场」共用模块级存储，切页签卸载组件后还能接回来。
+            const kbPreviewDataRef = React.useRef(kbSession.data);
             // 预览批次的请求号：一次选了多份时，后一批的选择作废前一批未完成的预览。
             const kbPreviewSeq = React.useRef(0);
             // 异步回来时要拿「最新的」state：闭包里那份是发起请求那一刻的旧值。
@@ -7121,11 +7343,43 @@ window.__ModuleLoader__.load({
 
             // patch 立刻并进 latest.current：写入成功后会先清输入框、再等一次 reload，
             // 只写 setState 的话 reload 响应会按旧 state 合并，把刚清掉的字又带回来。
+            const KB_UPLOAD_FIELDS = ["kbPreviews", "kbEstimate", "kbPaused", "kbUploadNote", "kbProgress", "kbUploading",
+                "kbAi", "kbAiModel", "kbRecursive", "kbSelected", "kbSelectedKey", "kbFolder", "kbMode", "kbSort", "kbSortDir", "kbView",
+                "ocr"];
+            const pickKbUpload = (from) => {
+                const picked = {};
+                for (const field of KB_UPLOAD_FIELDS) {
+                    if (from && Object.prototype.hasOwnProperty.call(from, field)) picked[field] = from[field];
+                }
+                return picked;
+            };
             const patchState = (patch) => {
                 const merged = Object.assign({}, latest.current, patch);
                 latest.current = merged;
+                // 现场同步到模块级并按会话落一份 sessionStorage：切页签卸载 / 刷新页面
+                // 都能接回来（正文按大小取舍，拿不到的卡在恢复时会被移除）。
+                Object.assign(kbSession.values, pickKbUpload(merged));
                 setState(merged);
+                kbSaveSession(kbSession, kbSessionKey);
+                if (typeof kbSession.apply === "function" && patch) {
+                    kbSession.apply(pickKbUpload(patch));
+                }
             };
+            React.useEffect(() => {
+                const applyPatch = (picked) => {
+                    setState((prev) => {
+                        const next = Object.assign({}, prev, picked);
+                        latest.current = next;
+                        return next;
+                    });
+                };
+                kbSession.apply = applyPatch;
+                return () => {
+                    // 只注销自己：卸载与重挂载挨得很近时，旧组件的 cleanup 不能把
+                    // 新组件刚登记的通道清掉。
+                    if (kbSession.apply === applyPatch) kbSession.apply = null;
+                };
+            }, []);
 
             /**
              * 面板根（「再显示 N 条」与「回到顶部」共用）。
@@ -7198,6 +7452,15 @@ window.__ModuleLoader__.load({
                     && !(patch && Object.prototype.hasOwnProperty.call(patch, "kbSummaryOffset"))) {
                     initialPatch.kbSummaryOffset = 0;
                 }
+                // 换一份文档就回到块清单第一页并展开：否则从一份 57 块的文档切到
+                // 另一份时，会停在上一份的第 3 页，看起来像「文档只有一半」。
+                const docChanged = patch !== undefined && patch !== null
+                    && Object.prototype.hasOwnProperty.call(patch, "kbDoc")
+                    && String(patch.kbDoc || "") !== String(latest.current.kbDoc || "");
+                if (docChanged) {
+                    if (!Object.prototype.hasOwnProperty.call(patch, "kbChunkPage")) initialPatch.kbChunkPage = 1;
+                    if (!Object.prototype.hasOwnProperty.call(patch, "kbChunksOpen")) initialPatch.kbChunksOpen = true;
+                }
                 if (folderChanged) {
                     // 路径与后退栈都等成功响应再提交；偏移 / 文档选择等可以立刻生效。
                     delete initialPatch.kbFolder;
@@ -7229,6 +7492,9 @@ window.__ModuleLoader__.load({
                     if (base.kbRelated) params.push("kbrelated=" + encodeURIComponent(base.kbRelated));
                     // 摘要块是 SQLite 里的派生数据：只有知识库页签要看，别让别的页签打开库。
                     params.push("kbsummaries=1");
+                    // 向量覆盖（第一百一十九轮）：块清单上的「补向量（N 块）」按钮要数字。
+                    // 这一页本来就会为摘要块打开 SQLite，多一个 count 不增加打开次数。
+                    params.push("kbstats=1");
                     params.push("kbsummariesoffset=" + encodeURIComponent(String(Math.max(0, Number(base.kbSummaryOffset) || 0))));
                     params.push("kbsummarieslimit=" + encodeURIComponent(String(Math.max(1, Number(base.kbSummaryLimit) || 10))));
                     // 真分页：窗口与排序都由服务端算，前端只报「第几页、怎么排」。
@@ -7247,7 +7513,7 @@ window.__ModuleLoader__.load({
                 }
                 let pending;
                 try {
-                    pending = fetch(url, { headers: { accept: "application/json" } });
+                    pending = fetchRead(url, { headers: { accept: "application/json" } });
                 } catch (error) {
                     const reason = "读取记忆失败：" + (error && error.message ? error.message : String(error));
                     const failure = { loading: false, refreshing: false, error: reason };
@@ -7307,6 +7573,15 @@ window.__ModuleLoader__.load({
                     if (body.kbPage && typeof body.kbPage === "object" && Number.isFinite(Number(body.kbPage.offset))) {
                         next.kbOffset = Math.max(0, Number(body.kbPage.offset));
                     }
+                    // 从检索命中 / 相邻块跳进来时，目标块可能不在第一页：按块在
+                    // 文档里的序号把页码一起带上，否则正文会「打开了但看不见」。
+                    const landedChunks = body.kbDoc && Array.isArray(body.kbDoc.chunks) ? body.kbDoc.chunks : [];
+                    if (base.kbChunk && landedChunks.length > 0) {
+                        const at = landedChunks.findIndex((chunk) => String(chunk && chunk.id || "") === String(base.kbChunk));
+                        const size = KB_CHUNK_PAGE_SIZES.indexOf(Number(latest.current.kbChunkPageSize)) >= 0
+                            ? Number(latest.current.kbChunkPageSize) : KB_CHUNK_PAGE_DEFAULT;
+                        if (at >= 0) next.kbChunkPage = Math.floor(at / size) + 1;
+                    }
                     if (body.kbSummariesPage && typeof body.kbSummariesPage === "object" && Number.isFinite(Number(body.kbSummariesPage.offset))) {
                         next.kbSummaryOffset = Math.max(0, Number(body.kbSummariesPage.offset));
                         // 服务端会按硬上限把每页条数收口；回写生效值，下一页才不会换窗口。
@@ -7317,7 +7592,10 @@ window.__ModuleLoader__.load({
                     patchState(next);
                 }, (error) => {
                     if (kbViewSeq.current !== seq) return;
-                    const reason = "读取记忆失败：" + (error && error.message ? error.message : String(error));
+                    const aborted = error && (error.name === "AbortError" || /abort/i.test(String(error.message || "")));
+                    const reason = aborted
+                        ? "读取记忆超时：服务可能刚重启，刷新页面再试。"
+                        : "读取记忆失败：" + (error && error.message ? error.message : String(error));
                     const failure = { loading: false, refreshing: false, error: reason };
                     if (folderChanged) {
                         failure.kbFolderNotice = noticeFor(reason);
@@ -7347,8 +7625,12 @@ window.__ModuleLoader__.load({
                     || String(base.galleryCategory || "") !== ""
                     || base.galleryFavorite === true
                     || imageQuery;
+                const pageLimit = GALLERY_PAGE_SIZES.indexOf(Number(base.galleryLimit)) >= 0
+                    ? Number(base.galleryLimit) : GALLERY_PAGE_DEFAULT;
+                const pageOffset = Number.isFinite(Number(base.galleryOffset))
+                    ? Math.max(0, Math.trunc(Number(base.galleryOffset))) : 0;
                 if (searching) {
-                    params.push("view=search", "limit=60");
+                    params.push("view=search", "limit=" + String(pageLimit), "offset=" + String(pageOffset));
                     if (String(base.galleryApplied || "") !== "") params.push("q=" + encodeURIComponent(String(base.galleryApplied)));
                     if (String(base.galleryTags || "") !== "") params.push("tags=" + encodeURIComponent(String(base.galleryTags)));
                     if (String(base.galleryCategory || "") !== "") params.push("category=" + encodeURIComponent(String(base.galleryCategory)));
@@ -7369,14 +7651,14 @@ window.__ModuleLoader__.load({
                         params.push("allowUpload=true");
                     }
                 } else {
-                    params.push("view=list", "limit=200");
+                    params.push("view=list", "limit=" + String(pageLimit), "offset=" + String(pageOffset));
                 }
                 patchState(Object.assign({}, patch || {}, { galleryLoading: true, galleryError: "" }));
                 if (typeof fetch !== "function") {
                     patchState({ galleryLoading: false, galleryError: "当前环境没有 fetch，无法读取图库（这一格只在浏览器里工作）。" });
                     return;
                 }
-                return Promise.resolve(fetch(GALLERY_PATH + "?" + params.join("&"), { headers: { accept: "application/json" } }))
+                return fetchRead(GALLERY_PATH + "?" + params.join("&"), { headers: { accept: "application/json" } })
                     .then((response) => Promise.resolve(response.json()).then((body) => ({ response: response, body: body }), () => ({ response: response, body: null })))
                     .then((result) => {
                         const body = result.body;
@@ -7384,9 +7666,17 @@ window.__ModuleLoader__.load({
                             patchState({ galleryLoading: false, galleryError: String((body && body.error) || ("图库端点没有返回 JSON（HTTP " + (result.response && result.response.status ? result.response.status : "?") + "）。")) });
                             return;
                         }
-                        patchState(Object.assign({}, patch || {}, { galleryLoading: false, galleryError: "", galleryData: body }));
+                        const landed = Object.assign({}, patch || {}, { galleryLoading: false, galleryError: "", galleryData: body });
+                        // 服务端会把越界 offset 回拉到合法页：回写生效值，下一次「下一页」
+                        // 才不会从越界位置继续跳。
+                        if (Number.isFinite(Number(body.offset))) landed.galleryOffset = Math.max(0, Number(body.offset));
+                        if (Number.isFinite(Number(body.limit))) landed.galleryLimit = Math.max(1, Number(body.limit));
+                        patchState(landed);
                     }, (error) => {
-                        patchState({ galleryLoading: false, galleryError: "读取图库失败：" + String(error && error.message ? error.message : error) });
+                        const aborted = error && (error.name === "AbortError" || /abort/i.test(String(error.message || "")));
+                        patchState({ galleryLoading: false, galleryError: aborted
+                            ? "读取图库超时：服务可能刚重启，刷新页面再试。"
+                            : "读取图库失败：" + String(error && error.message ? error.message : error) });
                     });
             };
 
@@ -8069,6 +8359,9 @@ window.__ModuleLoader__.load({
                             loadGalleryStatus();
                             loadGallery({});
                         }
+                        // 知识库也一样：进页签就取一次快照，块向量覆盖（kbstats）与摘要块
+                        // 都在这次请求里算 —— 否则「补向量（N 块）」要等用户先点一份文档才出现。
+                        if (tab.key === "kb") load({});
                         scrollPanelTop();
                     },
                     onMouseEnter: () => patchState({ hoverTab: tab.key }),
@@ -8880,6 +9173,12 @@ window.__ModuleLoader__.load({
             // 模型未就绪时置灰并显示原因，不做「看起来能点、实际静默降级」。
             const kbLlmCfg = data && data.config && data.config.kbLlm ? data.config.kbLlm : null;
             const kbAiReady = kbLlmCfg !== null && kbLlmCfg.ready === true;
+            // 勾选会跨卸载 / 刷新保留，但「模型这一轮不可用」时不能留着一个勾着却发不出去的开关：
+            // 配置读回来以后把它关掉（否则用户看到一个灰掉的勾，入库还会带 ai:true）。
+            React.useEffect(() => {
+                if (data === null || kbLlmCfg === null || kbAiReady) return;
+                if (latest.current.kbAi === true) patchState({ kbAi: false });
+            }, [data]);
             const kbCatalog = state.kbAiCatalog && typeof state.kbAiCatalog === "object" ? state.kbAiCatalog : null;
             const kbModelOptions = [];
             if (kbLlmCfg !== null && kbLlmCfg.mode === "host" && kbCatalog !== null && Array.isArray(kbCatalog.providers)) {
@@ -8893,7 +9192,8 @@ window.__ModuleLoader__.load({
                 }
             }
             // ref 必须在任何读取 .current 的渲染表达式之前声明（暂停卡在下面就要读它）。
-            const kbAiPendingRef = React.useRef(null);
+            // 用模块级对象做初值：切页签卸载后，暂停/续跑的任务键与正文还在。
+            const kbAiPendingRef = React.useRef(kbSession.pendingRef);
             const kbAiBar = h("div", {
                 style: Object.assign({}, S.kbSelectBar, { borderStyle: "solid", marginBottom: "10px" }),
                 "data-kb-ai": "true",
@@ -8906,6 +9206,11 @@ window.__ModuleLoader__.load({
                             const on = Boolean(event.target.checked);
                             if (on && !kbAiReady) return;
                             patchState({ kbAi: on });
+                            // 勾上 AI 时，已经在待入库里的文件要按「有模型」重算一次预估：
+                            // 否则确认后用的还是没模型时那张卡的结论。
+                            if (on && (Array.isArray(latest.current.kbPreviews) ? latest.current.kbPreviews.length : 0) > 0) {
+                                kbRefreshAutoEstimate();
+                            }
                         },
                     }),
                     "上传时用模型切片 / 摘要（发原文给配置的模型，可能计费）"),
@@ -8973,6 +9278,12 @@ window.__ModuleLoader__.load({
             const kbEstimateAi = kbEstimate !== null && kbEstimate.ai && typeof kbEstimate.ai === "object" ? kbEstimate.ai : null;
             // 只有「通道不可用」才拦真实入库；duplicate 是 0 次模型调用但仍可搬 / 换档。
             const kbEstimateUnavailable = kbEstimateAi !== null && kbEstimateAi.available === false;
+            // 超预算必须在这里就拦住：真入库时要先识别、抽正文才轮到预算检查，
+            // 那时候 OCR 的成本已经花掉了（第一百一十七轮）。
+            const kbEstimateOverBudget = kbEstimate !== null
+                && kbEstimate.estimate !== null && typeof kbEstimate.estimate === "object"
+                && kbEstimate.estimate.overBudget === true;
+            const kbEstimateBlocked = kbEstimateUnavailable || kbEstimateOverBudget;
             const kbEstimateDuplicate = kbEstimate !== null && kbEstimate.duplicate === true;
             const kbEstimateReason = kbEstimateUnavailable
                 ? (String(kbEstimateAi.reason || "").trim() || "宿主没有可用的 llm 服务。")
@@ -8986,7 +9297,9 @@ window.__ModuleLoader__.load({
                 h("div", {
                     style: Object.assign({}, S.note, { color: M.textSecondary }),
                     "data-kb-estimate-folder": String(kbEstimate.folder || ""),
-                }, "目标文件夹：「" + (String(kbEstimate.folder || "") === "" ? "全部文档" : String(kbEstimate.folder)) + "」"),
+                }, Array.isArray(kbEstimate.batchRows) && String(kbEstimate.folder || "") === ""
+                    ? "目标文件夹：按每份预览卡自己的文件夹"
+                    : "目标文件夹：「" + (String(kbEstimate.folder || "") === "" ? "全部文档" : String(kbEstimate.folder)) + "」"),
                 h("div", {
                     style: Object.assign({}, S.note, { color: M.textSecondary }),
                     "data-kb-estimate-model": String(kbEstimate.aiModel || ""),
@@ -9010,24 +9323,60 @@ window.__ModuleLoader__.load({
                     + " · 单元 " + String(kbEstimate.estimate && kbEstimate.estimate.units || 0)
                     + " · 批次 " + String(kbEstimate.estimate && kbEstimate.estimate.batches || 0)
                     + " · 调用 " + String(kbEstimate.estimate && kbEstimate.estimate.calls || 0)),
+                Array.isArray(kbEstimate.batchRows) && kbEstimate.batchRows.length > 0
+                    ? h("div", { style: Object.assign({}, S.note, { color: M.textSecondary }), "data-kb-estimate-batch": "true" },
+                        "逐份：" + kbEstimate.batchRows.map((row) => String(row.name || "")
+                            + (Number(row.calls) > 0 ? "（" + String(row.calls) + " 次调用）" : "（不调用模型）")).join("；"))
+                    : null,
+                Number(kbEstimate.ocrPages) > 0
+                    ? h("div", {
+                        style: Object.assign({}, S.note, { color: M.warn }),
+                        "data-kb-estimate-ocr": String(kbEstimate.ocrPages),
+                    }, "其中 " + String(kbEstimate.ocrPages) + " 页没有文本层：确认后先自动识别文字，再切片与摘要，最后合并成一条文档（识别费用另计）。")
+                    : null,
                 kbEstimate.estimate === null
                     ? null
                     : h("div", { style: Object.assign({}, S.note, { color: M.caption }) },
                         "预计输入 " + String(kbEstimate.estimate.estimatedInputTokens || 0) + " tokens"
                         + " · 输出 " + String(kbEstimate.estimate.estimatedOutputTokens || 0) + " tokens"
-                        + " · 上限 " + String(kbEstimate.estimate.maxCalls || 0) + " 次调用"),
-                kbEstimate.estimate !== null && kbEstimate.estimate.overBudget === true
-                    ? h("div", { style: Object.assign({}, S.note, { color: M.warn }) }, "超出预算：这份文件按当前预算处理不了，服务端不会调用模型。")
+                        + (Number(kbEstimate.estimate.maxCalls) > 0
+                            ? " · 上限 " + String(kbEstimate.estimate.maxCalls) + " 次调用"
+                            : " · 不设总调用上限")
+                        + (kbEstimate.estimate.strategy === "boundary"
+                            ? " · 边界窗口 " + String((kbEstimate.estimate.windows || 0)) + " 个"
+                            : "")),
+                kbEstimate.estimate === null || kbEstimate.estimate.price === null || kbEstimate.estimate.price === undefined
+                    ? null
+                    : kbEstimate.estimate.price.known === true
+                        ? h("div", { style: Object.assign({}, S.note, { color: M.caption }), "data-kb-estimate-price": "true" },
+                            "预计花费 " + (Number(kbEstimate.estimate.price.totalUSD) < 0.01
+                                ? "$" + Number(kbEstimate.estimate.price.totalUSD).toFixed(6)
+                                : "$" + Number(kbEstimate.estimate.price.totalUSD).toFixed(3))
+                            + (Number(kbEstimate.estimate.price.savingsUSD) > 0
+                                ? "（命中前缀缓存可省 $" + Number(kbEstimate.estimate.price.savingsUSD).toFixed(6) + "）"
+                                : "")
+                            + " · 价格来自 models.dev")
+                        : h("div", { style: Object.assign({}, S.note, { color: M.caption }) },
+                            String((kbEstimate.estimate.price && kbEstimate.estimate.price.reason) || "金额未知：models.dev 没收录这个模型")),
+                kbEstimateOverBudget
+                    ? h("div", { style: Object.assign({}, S.note, { color: M.warn }), "data-kb-estimate-over-budget": "true" },
+                        "超出预算：这份文件按当前预算处理不了，服务端不会调用模型。调大「总调用上限」或按卷 / 章拆小后再入库。")
                     : null,
                 String(kbEstimate.note || "") === "" ? null : h("div", { style: Object.assign({}, S.note, { color: M.caption }) }, String(kbEstimate.note)),
                 h("div", { style: { display: "flex", gap: "8px", marginTop: "8px" } },
                     h("button", {
                         type: "button", className: "om-btn", "data-kb-estimate-start": "true",
-                        style: Object.assign({}, S.kbMode, kbEstimateUnavailable ? { opacity: 0.55, cursor: "not-allowed" } : {}),
-                        disabled: kbEstimateUnavailable,
-                        title: kbEstimateUnavailable ? "模型通道不可用：先修好通道再入库" : undefined,
+                        style: Object.assign({}, S.kbMode, kbEstimateBlocked ? { opacity: 0.55, cursor: "not-allowed" } : {}),
+                        disabled: kbEstimateBlocked,
+                        title: kbEstimateUnavailable ? "模型通道不可用：先修好通道再入库"
+                            : (kbEstimateOverBudget ? "超出调用上限：先调大上限或按卷 / 章拆小" : undefined),
                         onClick: () => { startKbEstimated(); },
-                    }, kbEstimateUnavailable ? "通道不可用" : (kbEstimateDuplicate ? "按此入库（0 次模型调用）" : "开始入库")),
+                    }, kbEstimateUnavailable ? "通道不可用"
+                        : (kbEstimateOverBudget ? "超出预算"
+                        : (kbEstimateDuplicate ? "按此入库（0 次模型调用）"
+                            : (Array.isArray(kbEstimate.batchRows)
+                                ? "开始批量入库（" + String(kbEstimate.batchRows.length) + " 份）"
+                                : "开始入库")))),
                     h("button", {
                         type: "button", className: "om-btn", "data-kb-estimate-cancel": "true",
                         style: S.kbMode,
@@ -9065,35 +9414,82 @@ window.__ModuleLoader__.load({
             const kbUploadNote = String(state.kbUploadNote || "") === "" ? null
                 : h("div", { style: { fontSize: "11px", color: M.textSecondary, marginBottom: "8px" }, "data-kb-upload-note": "true" }, String(state.kbUploadNote));
 
-            // 流式进度条（第一百一十轮）：阶段来自服务端 NDJSON，模型批次按 done/total 画。
+            // 流式进度条（第一百一十轮；第一百一十五轮改成整体进度）：一条上传分三段
+            // （抽取 → 切片规划 → 模型批次），批量时再按份数折算。百分比与标签同源，
+            // 标签里写出「整体 N%」—— 之前只按批次画、又加了 30% 起步的基线，7/18 批
+            // 却已经过半，看起来像比例错了。
             // 只有真正在跑的上传才有 progress；预估、预览与普通入库不显示。
             const kbProgressData = state.kbProgress !== null && typeof state.kbProgress === "object" ? state.kbProgress : null;
-            let kbProgressLabel = "";
-            let kbProgressPercent = 6;
+            let kbProgressStageLabel = "";
+            let kbProgressInner = 0;
             if (kbProgressData !== null) {
                 const phase = String(kbProgressData.phase || "");
                 const done = Number(kbProgressData.doneBatches) || 0;
                 const total = Number(kbProgressData.totalBatches) || 0;
                 const calls = Number(kbProgressData.calls) || 0;
                 if (phase === "extract") {
-                    kbProgressLabel = "正在抽取正文…";
-                    kbProgressPercent = 18;
+                    kbProgressStageLabel = "正在抽取正文…";
+                    kbProgressInner = 8;
+                } else if (phase === "ocr") {
+                    // 自动识别阶段（第一百一十六轮）：只识别缺文本层的页段，
+                    // 进度按「已识别段 / 总段」走；OCR 之后才是切片与模型。
+                    const ocrDone = Number(kbProgressData.ocrDone) || 0;
+                    const ocrTotal = Number(kbProgressData.ocrTotal) || 0;
+                    kbProgressInner = ocrTotal > 0
+                        ? 10 + Math.round(Math.min(ocrDone, ocrTotal) / ocrTotal * 10)
+                        : 12;
+                    kbProgressStageLabel = ocrTotal > 0
+                        ? "识别文字 " + String(ocrDone) + "/" + String(ocrTotal) + " 段"
+                        : "正在识别文字…";
                 } else if (phase === "chunks") {
-                    kbProgressLabel = "正在切片并规划模型批次…";
-                    kbProgressPercent = 26;
+                    kbProgressStageLabel = "正在切片并规划模型批次…";
+                    kbProgressInner = 22;
                 } else if (phase === "plan") {
-                    kbProgressLabel = total > 0 ? "模型批次已规划：" + String(total) + " 批" : "正在规划模型批次…";
-                    kbProgressPercent = 30;
+                    kbProgressStageLabel = total > 0 ? "模型批次已规划：" + String(total) + " 批" : "正在规划模型批次…";
+                    kbProgressInner = 24;
                 } else if (phase === "model") {
-                    kbProgressPercent = total > 0 ? 30 + Math.round((Math.min(done, total) / total) * 69) : 40;
+                    const ratio = total > 0 ? Math.min(done, total) / total : 0;
+                    kbProgressInner = total > 0 ? 24 + Math.round(ratio * 72) : 40;
+                    // 批次跑完还要写库：留最后一步，不收满 100%。
+                    if (total > 0 && done >= total) kbProgressInner = 98;
                     const detail = ["模型 " + String(done) + "/" + String(total) + " 批", "已调用 " + String(calls) + " 次"];
                     if (Number(kbProgressData.degraded) > 0) detail.push("降级 " + String(kbProgressData.degraded) + " 批");
                     if (Number(kbProgressData.truncated) > 0) detail.push("截断 " + String(kbProgressData.truncated) + " 次");
-                    kbProgressLabel = detail.join(" · ");
+                    kbProgressStageLabel = detail.join(" · ");
+                } else if (phase === "embed") {
+                    // 入库即向量（第一百一十九轮）：正文与块已经写完，最后补向量；
+                    // 这一段的 done/total 是**块**，不是模型批次，标签必须写清楚。
+                    const embedDone = Number(kbProgressData.embedDone) || 0;
+                    const embedTotal = Number(kbProgressData.embedTotal) || 0;
+                    const ratio = embedTotal > 0 ? Math.min(embedDone, embedTotal) / embedTotal : 0;
+                    kbProgressInner = embedTotal > 0 ? 96 + Math.round(ratio * 3) : 96;
+                    kbProgressStageLabel = embedTotal > 0
+                        ? "向量 " + String(embedDone) + "/" + String(embedTotal) + " 块"
+                        : "正在补向量…";
                 } else {
-                    kbProgressLabel = "正在上传并处理…";
-                    kbProgressPercent = 10;
+                    kbProgressStageLabel = "正在上传并处理…";
+                    kbProgressInner = 10;
                 }
+            }
+            // 批量：服务端进度只描述「当前这一份」，整体位置由客户端补在 progress.queue 里。
+            const kbProgressQueue = kbProgressData !== null
+                && kbProgressData.queue !== null && typeof kbProgressData.queue === "object"
+                ? {
+                    index: Number(kbProgressData.queue.index) || 0,
+                    total: Number(kbProgressData.queue.total) || 0,
+                }
+                : null;
+            let kbProgressPercent = Math.round(kbProgressInner);
+            let kbProgressLabel = kbProgressStageLabel;
+            if (kbProgressQueue !== null && kbProgressQueue.total > 1) {
+                const outer = (Math.max(1, Math.min(kbProgressQueue.index, kbProgressQueue.total)) - 1 + kbProgressInner / 100)
+                    / kbProgressQueue.total;
+                kbProgressPercent = Math.round(outer * 100);
+                kbProgressLabel = "第 " + String(kbProgressQueue.index) + "/" + String(kbProgressQueue.total)
+                    + " 份 · " + kbProgressStageLabel;
+            }
+            if (kbProgressData !== null && kbProgressLabel !== "") {
+                kbProgressLabel += " · 整体 " + String(kbProgressPercent) + "%";
             }
             const kbProgressBar = kbProgressData === null ? null : h("div", {
                 style: { margin: "2px 0 8px" },
@@ -9219,13 +9615,55 @@ window.__ModuleLoader__.load({
                 return body.result && typeof body.result === "object" ? body.result : {};
             }
             /**
+             * 大文件分片上传（第一百一十三轮）：File 直接当原始体，不 base64、不套 JSON。
+             *
+             * 80 MB 的 PDF 走 JSON 通道要 107 MB 请求体、解析后再翻一倍内存；这里只有
+             * 一份文件流。服务端拆完只回元数据（每份的页范围 / 字符数 / 块数），正文
+             * 留在私有暂存目录，入库时按 { token, index } 取，不需要客户端重传。
+             */
+            async function kbStageUpload(file, name) {
+                if (typeof fetch !== "function") throw new Error("当前环境没有 fetch，无法上传（这一格只在浏览器里工作）。");
+                const response = await fetch(KB_STAGE_PATH + "?cwd=" + encodeURIComponent(cwdFor || "")
+                    + "&name=" + encodeURIComponent(String(name || "文件")), {
+                    method: "POST",
+                    headers: { "content-type": "application/pdf" },
+                    body: file,
+                });
+                const parsed = await readKbUploadResponse(response);
+                if (parsed.body === null) throw new Error(parsed.problem);
+                const body = parsed.body;
+                if (!response.ok || body.ok !== true) {
+                    const detail = String(body.error || "").trim() || "分片上传失败，端点没有给出原因";
+                    const code = String(body.code || "").trim();
+                    throw new Error(detail + "（HTTP " + parsed.status + (code !== "" ? "；code " + code : "") + "）");
+                }
+                return body.result && typeof body.result === "object" ? body.result : {};
+            }
+            /** 取一份暂存分片的 base64（只在用户点「识别文字」时读，与 8–24 MB 的懒读纪律一致）。 */
+            async function kbStagePartRequest(token, index) {
+                if (typeof fetch !== "function") throw new Error("当前环境没有 fetch，无法读取分片（这一格只在浏览器里工作）。");
+                const response = await fetch(KB_STAGE_PART_PATH + "?cwd=" + encodeURIComponent(cwdFor || ""), {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ token: String(token), index: Number(index) || 0 }),
+                });
+                const parsed = await readKbUploadResponse(response);
+                if (parsed.body === null) throw new Error(parsed.problem);
+                const body = parsed.body;
+                if (!response.ok || body.ok !== true) {
+                    throw new Error(String(body.error || "读取暂存分片失败") + "（HTTP " + parsed.status + "）");
+                }
+                const result = body.result && typeof body.result === "object" ? body.result : {};
+                return String(result.data || "");
+            }
+            /**
              * 预估：只做纯计算，不落库、不调模型；用户看过调用数 / 预算后再决定是否入库。
              *
              * `content` 是「送什么正文」的那个对象：二进制通道是 `{ data }`，OCR 正文通道是
              * `{ text, ocr: true }`。两条通道共用同一条预估 → 确认 → 续跑流水线，所以
              * pending 里必须原样保留 content 的字段（`startKbEstimated` 只加 ai 开关）。
              */
-            async function estimateKbPayload(name, content, folder) {
+            async function estimateKbPayload(name, content, folder, options) {
                 // 暂停期间不允许从预览卡再起一轮预估：那会绕开续跑，变成从 0 开始的付费任务。
                 // 要重新开始，必须先点暂停卡上的「取消暂停」（显式放弃这份任务）。
                 const pausedNow = latest.current.kbPaused;
@@ -9237,7 +9675,8 @@ window.__ModuleLoader__.load({
                 try {
                     const body = content !== null && typeof content === "object" ? content : {};
                     const hasBody = (typeof body.data === "string" && body.data !== "")
-                        || (typeof body.text === "string" && body.text !== "");
+                        || (typeof body.text === "string" && body.text !== "")
+                        || (body.stage !== null && typeof body.stage === "object" && typeof body.stage.token === "string");
                     if (!hasBody) throw new Error(name + " 的内容是空的。");
                     // 目标文件夹必须是**预览时捕获的那一份**：预估与随后真正的入库都用
                     // pending.folder。若这里改读 state 的当前目录，用户中途换层就会变成
@@ -9246,9 +9685,15 @@ window.__ModuleLoader__.load({
                     // 模型也必须在预估时定死：用户在看过 0 次调用的 duplicate 预估后换模型，
                     // 不能让真实入库 / 续跑改用另一个（可能计费的）模型或另一个密钥。
                     const targetModel = String(state.kbAiModel || "");
+                    // 分片组（第一百一十五轮）：pending 里多记 groupKey / groupCount，
+                    // 收尾时按组删卡；内容仍是 { stage:{token,merge:true} }，不重传字节。
+                    const groupKey = options && typeof options.groupKey === "string" ? options.groupKey : "";
+                    const groupCount = options && Number(options.groupCount) > 0 ? Number(options.groupCount) : 0;
                     // pending 必须记住内容、目标文件夹与模型：确认入库时原样重发，服务端按内容认任务。
                     // `data` 与 `text`+`ocr` 都是正文载体，谁在 content 里就带谁。
-                    kbAiPendingRef.current = Object.assign({ name: name, folder: targetFolder }, body, { aiModel: targetModel });
+                    kbAiPendingRef.current = Object.assign({ name: name, folder: targetFolder }, body, {
+                        aiModel: targetModel, groupKey: groupKey, groupCount: groupCount,
+                    });
                     const result = await kbUploadRequest(Object.assign({}, body, {
                         name: name, folder: targetFolder,
                         ai: true, aiModel: targetModel,
@@ -9265,6 +9710,8 @@ window.__ModuleLoader__.load({
                             // duplicate：同内容 + 同切块档已在库里，实际入库 0 次模型调用（仍可
                             // 搬文件夹 / 换来源档），不能因此禁用「开始入库」。
                             duplicate: result.duplicate === true,
+                            groupKey: groupKey,
+                            groupCount: groupCount,
                         },
                     });
                 } catch (error) {
@@ -9275,11 +9722,22 @@ window.__ModuleLoader__.load({
                 // 按钮在 available === false 时已禁用；这里再兜一层，程序化触发也不发。
                 const shown = latest.current.kbEstimate;
                 if (shown && shown.ai && typeof shown.ai === "object" && shown.ai.available === false) return;
+                // 超预算同样在客户端闸住：放过去只会先识别、再被服务端拒掉（OCR 白花钱）。
+                if (shown && shown.estimate && typeof shown.estimate === "object" && shown.estimate.overBudget === true) return;
                 // 暂停后只允许续跑（aiResume:true）或显式取消；旧按钮回调、
                 // 连点两次都不能再发一次 aiResume:false 的付费请求。
                 if (String(latest.current.kbUploading || "") !== "") return;
                 const shownPaused = latest.current.kbPaused;
                 if (shownPaused !== null && typeof shownPaused === "object") return;
+                const pendingNow = kbAiPendingRef.current;
+                // 批量预估的「开始入库」：一份一份跑，进度条按份数折算。
+                if (pendingNow !== null && pendingNow !== undefined
+                    && Array.isArray(pendingNow.batchDocs) && pendingNow.batchDocs.length > 0) {
+                    patchState({ kbEstimate: null, kbProgress: { phase: "upload" } });
+                    // 模型随 pending 捕获：换下拉不能改变这次入库用的模型。
+                    await runKbBatch(pendingNow.batchDocs, pendingNow.aiModel);
+                    return;
+                }
                 const pending = kbAiPendingRef.current;
                 if (pending === null || pending === undefined) {
                     patchState({ actionError: "这份文件的内容已不在内存里，请重新选择同一个文件。" });
@@ -9287,19 +9745,27 @@ window.__ModuleLoader__.load({
                 }
                 patchState({ kbUploading: pending.name, actionError: "", kbUploadNote: "", kbProgress: { phase: "upload" } });
                 const onProgress = (event) => {
+                    const phase = String(event.phase || "model");
                     patchState({ kbProgress: {
-                        phase: String(event.phase || "model"),
+                        phase: phase,
                         doneBatches: Number(event.doneBatches) || 0,
                         totalBatches: Number(event.totalBatches) || 0,
                         calls: Number(event.calls) || 0,
                         degraded: Number(event.degraded) || 0,
                         truncated: Number(event.truncated) || 0,
+                        ocrDone: phase === "ocr" ? Number(event.done) || 0 : 0,
+                        ocrTotal: phase === "ocr" ? Number(event.total) || 0 : 0,
+                        embedDone: phase === "embed" ? Number(event.done) || 0 : 0,
+                        embedTotal: phase === "embed" ? Number(event.total) || 0 : 0,
                     } });
                 };
                 try {
                     // 不再读 state.kbAiModel：模型已随 pending 捕获，换下拉不改变本次入库。
                     const result = await kbUploadRequest(Object.assign({}, pending, {
                         ai: true, aiEstimate: false, aiResume: false, stream: true,
+                        // 扫描件整份没有文本层时由服务端自动识别；正文本来就是识别结果的
+                        // （pending.ocr === true）保留标记，不被 'auto' 覆盖。
+                        ocr: pending.ocr === true ? true : "auto",
                     }), { onProgress: onProgress });
                     await kbHandleIngestResult(pending, result);
                 } catch (error) {
@@ -9318,19 +9784,25 @@ window.__ModuleLoader__.load({
                 }
                 patchState({ kbUploading: pending.name, actionError: "", kbUploadNote: "", kbProgress: { phase: "upload" } });
                 const onProgress = (event) => {
+                    const phase = String(event.phase || "model");
                     patchState({ kbProgress: {
-                        phase: String(event.phase || "model"),
+                        phase: phase,
                         doneBatches: Number(event.doneBatches) || 0,
                         totalBatches: Number(event.totalBatches) || 0,
                         calls: Number(event.calls) || 0,
                         degraded: Number(event.degraded) || 0,
                         truncated: Number(event.truncated) || 0,
+                        ocrDone: phase === "ocr" ? Number(event.done) || 0 : 0,
+                        ocrTotal: phase === "ocr" ? Number(event.total) || 0 : 0,
+                        embedDone: phase === "embed" ? Number(event.done) || 0 : 0,
+                        embedTotal: phase === "embed" ? Number(event.total) || 0 : 0,
                     } });
                 };
                 try {
                     // 续跑必须和预估同一个模型，否则可能接到另一个密钥 / 计费通道。
                     const result = await kbUploadRequest(Object.assign({}, pending, {
                         ai: true, aiEstimate: false, aiResume: true, stream: true,
+                        ocr: pending.ocr === true ? true : "auto",
                     }), { onProgress: onProgress });
                     await kbHandleIngestResult(pending, result);
                 } catch (error) {
@@ -9377,6 +9849,15 @@ window.__ModuleLoader__.load({
                         + (chunks > 0 ? " · " + String(chunks) + " 块" : "")
                         + (chars > 0 ? " · " + String(chars) + " 字符" : ""));
                 }
+                // 分片合并（第一百一十五轮）：说明这是「一本 PDF 一条文档」而不是 N 份。
+                if (row.merged !== null && typeof row.merged === "object") {
+                    const mergedParts = Number(row.merged.parts) || 0;
+                    const mergedPages = Number(row.merged.pages) || 0;
+                    parts.push("分片合并：" + (mergedParts > 0 ? String(mergedParts) + " 段" : "多段")
+                        + (mergedPages > 0 ? " · 共 " + String(mergedPages) + " 页" : ""));
+                    const mergedNote = String(row.merged.note || "").trim();
+                    if (mergedNote !== "") parts.push(mergedNote);
+                }
                 // OCR 正文与普通正文必须一眼分开：它是识别结果，不是源文件的文字层。
                 if (row.ocr === true) parts.push("正文来自 OCR 识别结果（已替换这份文件之前的识别内容）");
                 if (typeof row.removedOcrNote === "string" && row.removedOcrNote !== "") {
@@ -9401,6 +9882,17 @@ window.__ModuleLoader__.load({
                     if (degraded > 0) detail.push(String(degraded) + " 批降级为确定性切块");
                     if (errors > 0) detail.push("错误 " + String(errors) + " 条");
                     parts.push(detail.join(" · "));
+                }
+                // 向量回执（第一百一十九轮）：入库顺手补的向量数要写出来，
+                // 补不上的原因也照实写 —— 否则用户只看到块清单上「无向量」。
+                const embedding = row.embedding && typeof row.embedding === "object" ? row.embedding : null;
+                if (embedding !== null) {
+                    const embedded = Number(embedding.embedded) || 0;
+                    const pending = Number(embedding.pending) || 0;
+                    const embedError = String(embedding.error || "").trim();
+                    if (embedError !== "") parts.push("向量：没补上（" + embedError + "）");
+                    else if (embedded > 0) parts.push("向量：补了 " + String(embedded) + " 块" + (pending > 0 ? "，还缺 " + String(pending) + " 块" : ""));
+                    else if (pending > 0) parts.push("向量：还缺 " + String(pending) + " 块");
                 }
                 const note = String((ai && ai.note) || row.note || "").trim();
                 if (note !== "") parts.push("说明：" + note);
@@ -9433,14 +9925,21 @@ window.__ModuleLoader__.load({
                 // 再点一次「入库」就是重复写入 —— 非 AI 路径在 ingestPreview 里按 key
                 // 删卡，两条路的口径要一致。
                 const pendingName = String(pending && pending.name ? pending.name : "");
+                const pendingGroup = String(pending && pending.groupKey ? pending.groupKey : "");
                 const allPreviews = Array.isArray(latest.current.kbPreviews) ? latest.current.kbPreviews : [];
+                // 分片组按 groupKey 收尾：一本 PDF 的每张卡名字都不同，按名字删会留下
+                // 「库里已经有一份、面板上还挂着 N 张待入库」。
                 const droppedKeys = allPreviews
-                    .filter((one) => String(one.name) === pendingName)
+                    .filter((one) => pendingGroup !== ""
+                        ? String(one.stageGroup || "") === pendingGroup
+                        : String(one.name) === pendingName)
                     .map((one) => one.key);
                 for (const key of droppedKeys) delete kbPreviewDataRef.current[key];
                 patchState({
                     kbUploading: "", kbProgress: null, kbEstimate: null, kbPaused: null,
-                    kbPreviews: allPreviews.filter((one) => String(one.name) !== pendingName),
+                    kbPreviews: allPreviews.filter((one) => pendingGroup !== ""
+                        ? String(one.stageGroup || "") !== pendingGroup
+                        : String(one.name) !== pendingName),
                     kbUploadNote: kbIngestReceipt(pending.name, result, pending.folder),
                 });
                 load({ kbMode: "docs", kbDoc: "", kbChunk: "" });
@@ -9475,7 +9974,18 @@ window.__ModuleLoader__.load({
                     // 暂停任务不能被一次新预览顺手清掉；只有非暂停时选新文件才重置暂停态。
                     if (pausedBeforePreview === null || typeof pausedBeforePreview !== "object") previewPatch.kbPaused = null;
                     patchState(previewPatch);
-                    if (size > KB_OCR_CONTENT_MAX) {
+                    if (size > KB_STAGE_MAX_BYTES) {
+                        // 分片通道自己也有上限（256 MiB）：这不是 PDF 页数的问题，是「别把人家的
+                        // 内存当磁盘用」的边界。超过就明说，不假装能拆。
+                        patchState({ actionError: "“" + name + "”有 " + String(size) + " 字节，超过分片上传上限 256 MB：先按章拆开再试。" });
+                        continue;
+                    }
+                    // 80 MB 的 PDF 走分片通道（第一百一十三轮）：原始字节上传、服务端按页拆，
+                    // 只有 PDF 有这条通道 —— 其它格式没有页边界，硬拆只会切出半个对象。
+                    // 8 MB 以上 PDF 一律走分片通道（第一百一十五轮）：服务端按页拆开，
+                    // 入库时按页序合并成一条文档。24 MB 那条上限只留给「识别文字」。
+                    const stagedPdf = ext === "pdf" && size > KB_PREVIEW_LOCAL_MAX;
+                    if (size > KB_OCR_CONTENT_MAX && !stagedPdf) {
                         // 连 OCR 内容通道也不收：不读、不发，直接说清上限。
                         patchState({ actionError: "“" + name + "”有 " + String(size) + " 字节，超过单文件上限 24 MB（识别通道也是这个上限）：先压小或拆页再试。" });
                         continue;
@@ -9507,6 +10017,52 @@ window.__ModuleLoader__.load({
                             ocrEligible: false,
                             note: "文本文件有 " + String(size) + " 字节，超过单文档上限 2 MB：先切小或只放需要的那一节。",
                         });
+                        continue;
+                    }
+                    // 80 MB 级别的 PDF：不进 JSON 通道，原样字节上传，服务端拆完只回元数据。
+                    // 卡片里存 { stage:{token,index} } —— 入库与识别都按它取正文，不重传。
+                    if (stagedPdf) {
+                        try {
+                            const staged = await kbStageUpload(file, name);
+                            if (seqNow !== kbPreviewSeq.current) return;
+                            const parts = Array.isArray(staged && staged.parts) ? staged.parts : [];
+                            if (parts.length === 0) throw new Error("拆分结果里没有分片。");
+                            const token = String(staged.token || "");
+                            parts.forEach((part, partIndex) => {
+                                const partName = String(part && part.name || (name + "（第" + (partIndex + 1) + "份）"));
+                                const partKey = partName + "#" + String(kept.length) + "#" + String(Date.now()) + "#s" + String(partIndex);
+                                kbPreviewDataRef.current[partKey] = {
+                                    stage: { token: token, index: Number(part && part.index !== undefined ? part.index : partIndex) || 0 },
+                                };
+                                kept.push({
+                                    key: partKey,
+                                    // 同一份原文件的所有分片共用一个 stageGroup：入库时整组
+                                    // 合并成一条文档（第一百一十五轮），不再逐片落库。
+                                    stageGroup: token,
+                                    stageSource: name,
+                                    stageCount: parts.length,
+                                    partIndex: Number(part && part.index !== undefined ? part.index : partIndex) || 0,
+                                    groupHasText: parts.some((one) => one && (one.kind === "text" || one.kind === "ocr")),
+                                    name: partName,
+                                    ext: "pdf",
+                                    kind: String(part && part.kind || "unknown"),
+                                    ocrEligible: Boolean(part && part.ocrEligible === true),
+                                    chars: Number(part && part.chars) || 0,
+                                    chunks: Number(part && part.chunks) || 0,
+                                    bytes: Number(part && part.bytes) || 0,
+                                    images: Number(part && part.images) || 0,
+                                    head: String(part && part.head || ""),
+                                    note: String(part && part.note || "") || String(staged.note || ""),
+                                    truncated: Boolean(part && part.truncated === true),
+                                    pageFrom: Number(part && part.from) || 0,
+                                    pageTo: Number(part && part.to) || 0,
+                                    stageToken: token,
+                                    folder: targetFolder,
+                                });
+                            });
+                        } catch (error) {
+                            patchState({ actionError: "“" + name + "”没法自动拆分：" + String(error && error.message ? error.message : error) });
+                        }
                         continue;
                     }
                     // 大 PDF 是唯一例外：服务端会按页拆成多份（8–24 MB），拆完每份都
@@ -9593,29 +10149,116 @@ window.__ModuleLoader__.load({
                     if (!keepKeys.has(key)) delete kbPreviewDataRef.current[key];
                 }
                 patchState({ kbUploading: "", kbPreviews: kept });
+                // 加完文件就开始预估（单份、批量、分片组都一样）：先给价格，再一次确认，
+                // 用户不必先点「全部入库」才知道要花多少。
+                // 开了模型就自动预估；分片组不论开没开模型都必须走那张确认卡
+                // （组内逐片不再有单独的入库按钮）。普通文件没开模型时点「入库」直接写库。
+                const justDocs = kbBatchDocs();
+                const hasGroup = justDocs.some((doc) => String(doc.groupKey || "") !== "");
+                if (justDocs.length > 0 && (latest.current.kbAi === true || hasGroup)) await autoEstimateKbBatch(justDocs);
+            }
+            /** 丢掉一个分片组的所有卡与正文引用（合并入库完成 / 取消时用）。 */
+            function kbDropStageGroup(token) {
+                const groupToken = String(token || "");
+                const all = Array.isArray(latest.current.kbPreviews) ? latest.current.kbPreviews : [];
+                if (groupToken === "") return all;
+                for (const one of all) {
+                    if (String(one.stageGroup || "") === groupToken) delete kbPreviewDataRef.current[one.key];
+                }
+                return all.filter((one) => String(one.stageGroup || "") !== groupToken);
+            }
+            /**
+             * 一个分片组 = 一份文档（第一百一十五轮）。
+             *
+             * 80 MB 的 PDF 被拆成很多页段，但它们不是多份文件：入库时只发 token +
+             * merge:true，服务端按页序把正文拼成一条 manifest 行（一个 docId），
+             * 请求体里没有数据、也没有逐片调用。
+             */
+            async function ingestStageGroup(item) {
+                const token = String(item && item.stageGroup || "");
+                if (token === "") return;
+                const groupName = String(item && item.stageSource || item && item.name || "大文件");
+                const content = { stage: { token: token, merge: true } };
+                const groupCount = Number(item && item.stageCount) || 0;
+                if (latest.current.kbAi === true) {
+                    await estimateKbPayload(groupName, content, item.folder, { groupKey: token, groupCount: groupCount });
+                    return;
+                }
+                patchState({ kbUploading: groupName, actionError: "", kbUploadNote: "", kbProgress: { phase: "upload" } });
+                try {
+                    const result = await kbUploadRequest(Object.assign({
+                        name: groupName, folder: item.folder, ai: false, aiModel: "", stream: true,
+                    }, content), { onProgress: (event) => patchState({ kbProgress: {
+                        phase: String(event.phase || "model"),
+                        doneBatches: Number(event.doneBatches) || 0,
+                        totalBatches: Number(event.totalBatches) || 0,
+                        calls: Number(event.calls) || 0,
+                        degraded: Number(event.degraded) || 0,
+                        truncated: Number(event.truncated) || 0,
+                    } }) });
+                    const left = kbDropStageGroup(token);
+                    patchState({
+                        kbUploading: "",
+                        kbProgress: null,
+                        kbPreviews: left,
+                        kbUploadNote: kbIngestReceipt(groupName, result, item.folder),
+                    });
+                    load({ kbMode: "docs", kbDoc: "", kbChunk: "", kbOffset: 0 });
+                } catch (error) {
+                    patchState({ kbUploading: "", kbProgress: null, actionError: "入库失败：" + String(error && error.message ? error.message : error) });
+                }
             }
             /** 预览卡上的「入库」：未勾 AI 走确定性切块（零模型调用）；勾了就走预估 → 确认。 */
             async function ingestPreview(item) {
+                if (item && typeof item.stageGroup === "string" && item.stageGroup !== "") {
+                    await ingestStageGroup(item);
+                    return;
+                }
+                // 添加文件时已经预估过、卡上又点了「入库」：走同一张确认卡的执行路径，
+                // 不再另起一次预估（否则会冒出第二张卡，用户又得再确认一次）。
+                const estimateRows = Array.isArray(state.kbEstimate && state.kbEstimate.batchRows)
+                    ? state.kbEstimate.batchRows : [];
+                const coveredByEstimate = kbAiPendingRef.current !== null && estimateRows.some((row) => String(row && row.name || "") === String(item.name || ""));
+                if (coveredByEstimate) {
+                    // 用已经算好的那份预估直接确认，不再重算一次（重算会多花一次请求，
+                    // 也会把用户刚看到的价格换掉）。
+                    await startKbEstimated();
+                    return;
+                }
                 const stored = kbPreviewDataRef.current[item.key];
                 // 卡上的正文有两种载体：预览读到的原始文件（binary，base64 字符串），
                 // 或识别完成后的现成正文（{ text, ocr:true }）。两条都从这里进同一个入口。
-                const content = typeof stored === "string" && stored !== ""
-                    ? { data: stored }
-                    : (stored !== null && typeof stored === "object"
-                        && typeof stored.text === "string" && stored.text !== ""
-                        ? { text: stored.text, ocr: true }
-                        : null);
+                // 第三种载体（第一百一十三轮）：大 PDF 的分片不再驻留客户端，卡上只有
+                // { stage:{token,index} }；入库时服务端按它取暂存分片，字节不用重传。
+                const staged = stored !== null && typeof stored === "object"
+                    && stored.stage !== null && typeof stored.stage === "object"
+                    && typeof stored.stage.token === "string" && stored.stage.token !== ""
+                    ? { stage: { token: stored.stage.token, index: Number(stored.stage.index) || 0 } }
+                    : null;
+                const content = staged !== null
+                    ? staged
+                    : (typeof stored === "string" && stored !== ""
+                        ? { data: stored }
+                        : (stored !== null && typeof stored === "object"
+                            && typeof stored.text === "string" && stored.text !== ""
+                            ? { text: stored.text, ocr: true }
+                            : null));
                 if (content === null) {
                     patchState({ actionError: "这份文件的内容已不在内存里，请重新选择同一个文件。" });
                     return;
                 }
-                if (state.kbAi === true && (item.kind === "text" || item.kind === "ocr")) {
+                // 扫描件也走预估：服务端只回答「确认后要先识别」，金额等识别出正文再算。
+                if (state.kbAi === true && (item.kind === "text" || item.kind === "ocr" || item.kind === "scan")) {
                     await estimateKbPayload(item.name, content, item.folder);
                     return;
                 }
                 patchState({ kbUploading: item.name, actionError: "", kbUploadNote: "" });
                 try {
-                    const result = await kbUploadRequest(Object.assign({ name: item.name, folder: item.folder, ai: false, aiModel: "" }, content));
+                    // 扫描件：这次入库允许服务端自动识别文字（没有模型时也能一键入库）。
+                    const result = await kbUploadRequest(Object.assign({
+                        name: item.name, folder: item.folder, ai: false, aiModel: "",
+                        ocr: item.kind === "scan" ? "auto" : false,
+                    }, content));
                     delete kbPreviewDataRef.current[item.key];
                     patchState({
                         kbUploading: "",
@@ -9627,6 +10270,353 @@ window.__ModuleLoader__.load({
                 } catch (error) {
                     patchState({ kbUploading: "", actionError: "入库失败：" + String(error && error.message ? error.message : error) });
                 }
+            }
+            /**
+             * 「全部入库」要处理哪些文档（第一百一十五轮）。
+             *
+             * 分片组只算一份（token 合并），其余卡片按自身类型各自一份；不支持 / 损坏 /
+             * 未预览的卡不进来 —— 批量不该把「点不动的卡」也算成待办。
+             */
+            function kbBatchDocs() {
+                const all = Array.isArray(latest.current.kbPreviews) ? latest.current.kbPreviews : [];
+                const docs = [];
+                const seenGroups = new Set();
+                for (const item of all) {
+                    const kind = String(item.kind || "text");
+                    const groupKey = String(item.stageGroup || "");
+                    if (groupKey !== "") {
+                        if (seenGroups.has(groupKey)) continue;
+                        seenGroups.add(groupKey);
+                        const parts = all.filter((one) => String(one.stageGroup || "") === groupKey);
+                        docs.push({
+                            groupKey: groupKey,
+                            key: item.key,
+                            name: String(item.stageSource || item.name || "大文件"),
+                            folder: item.folder,
+                            parts: parts.length,
+                            chars: parts.reduce((sum, one) => sum + (Number(one.chars) || 0), 0),
+                            hasText: parts.some((one) => one.kind === "text" || one.kind === "ocr"),
+                        });
+                        continue;
+                    }
+                    if (kind !== "text" && kind !== "ocr" && kind !== "image") continue;
+                    docs.push({
+                        groupKey: "",
+                        key: item.key,
+                        name: String(item.name || ""),
+                        folder: item.folder,
+                        parts: 1,
+                        chars: Number(item.chars) || 0,
+                        hasText: kind === "text" || kind === "ocr",
+                    });
+                }
+                return docs;
+            }
+            /** 一份待入库文档的正文载体：分片组只给 token，其余从预览 ref 里取。 */
+            function kbDocContent(doc) {
+                if (doc && typeof doc.groupKey === "string" && doc.groupKey !== "") {
+                    return { stage: { token: doc.groupKey, merge: true } };
+                }
+                const stored = doc ? kbPreviewDataRef.current[doc.key] : undefined;
+                if (typeof stored === "string" && stored !== "") return { data: stored };
+                if (stored !== null && typeof stored === "object"
+                    && typeof stored.text === "string" && stored.text !== "") {
+                    return { text: stored.text, ocr: true };
+                }
+                return null;
+            }
+            /** 批量预估的合计：各份显然相加；策略不同就标 mixed，价格只在全部已知时给金额。 */
+            function kbAggregateRows(rows) {
+                const total = {
+                    strategy: "", chars: 0, units: 0, batches: 0, calls: 0, windows: 0,
+                    estimatedInputTokens: 0, estimatedOutputTokens: 0, estimatedOutputTokensUpper: 0,
+                    maxCalls: 0, systemTokens: 0, inputCharsPerCall: 0, unitsPerBatch: 0,
+                    overBudget: false, cache: { cachedInputTokens: 0, sharePercent: 0 },
+                };
+                const strategies = new Set();
+                let priceKnown = true;
+                let totalUSD = 0;
+                let savingsUSD = 0;
+                let unavailable = 0;
+                let available = 0;
+                let chatModel = "";
+                for (const row of rows) {
+                    const result = row.result || {};
+                    const estimate = result.estimate && typeof result.estimate === "object" ? result.estimate : null;
+                    if (result.ai && typeof result.ai === "object") {
+                        if (result.ai.available === false) unavailable += 1; else available += 1;
+                    }
+                    if (estimate === null) continue;
+                    total.chars += Number(result.chars) || Number(estimate.chars) || 0;
+                    total.units += Number(estimate.units) || 0;
+                    total.batches += Number(estimate.batches) || 0;
+                    total.calls += Number(estimate.calls) || 0;
+                    total.windows += Number(estimate.windows) || 0;
+                    total.estimatedInputTokens += Number(estimate.estimatedInputTokens) || 0;
+                    total.estimatedOutputTokens += Number(estimate.estimatedOutputTokens) || 0;
+                    total.estimatedOutputTokensUpper += Number(estimate.estimatedOutputTokensUpper) || Number(estimate.estimatedOutputTokens) || 0;
+                    total.maxCalls += Number(estimate.maxCalls) || 0;
+                    total.systemTokens += Number(estimate.systemTokens) || 0;
+                    total.inputCharsPerCall = Math.max(total.inputCharsPerCall, Number(estimate.inputCharsPerCall) || 0);
+                    total.unitsPerBatch = Math.max(total.unitsPerBatch, Number(estimate.unitsPerBatch) || 0);
+                    if (total.cache !== null && estimate.cache && typeof estimate.cache === "object") {
+                        total.cache.cachedInputTokens += Number(estimate.cache.cachedInputTokens) || 0;
+                    }
+                    if (estimate.overBudget === true) total.overBudget = true;
+                    strategies.add(String(estimate.strategy || ""));
+                    const price = estimate.price && typeof estimate.price === "object" ? estimate.price : null;
+                    if (price === null || price.known !== true) priceKnown = false;
+                    else {
+                        totalUSD += Number(price.totalUSD) || 0;
+                        savingsUSD += Number(price.savingsUSD) || 0;
+                        if (chatModel === "") chatModel = String(price.model || "");
+                    }
+                }
+                total.cache.sharePercent = total.estimatedInputTokens > 0
+                    ? Number(((total.cache.cachedInputTokens / total.estimatedInputTokens) * 100).toFixed(1)) : 0;
+                total.strategy = strategies.size === 1 ? String([...strategies][0] || "") : "mixed";
+                const estimate = Object.assign({}, total, {
+                    price: priceKnown && totalUSD >= 0
+                        ? { known: true, totalUSD: Number(totalUSD.toFixed(6)), upperUSD: Number(totalUSD.toFixed(6)), savingsUSD: Number(savingsUSD.toFixed(6)), currency: "USD", model: chatModel }
+                        : { known: false, reason: "批量里有些模型的单价没有收录，金额未知（token 估算仍然有效）。" },
+                });
+                // 通道不可用时把服务端给的直接原因留下来（旧单份路径就是这样显示的）。
+                const reasons = rows.map((row) => row.result && row.result.ai && row.result.ai.reason)
+                    .filter((one) => typeof one === "string" && one.trim() !== "");
+                const ai = unavailable > 0 && available === 0
+                    ? { available: false, reason: reasons[0] || "这些文件的模型通道都不可用。" }
+                    : { available: true, note: unavailable > 0 ? unavailable + " 份的模型通道不可用，入库时会退回确定性切块。" : "" };
+                return { chars: total.chars, estimate: estimate, ai: ai };
+            }
+            /** 批量预估：逐份 aiEstimate（不写库、不识别），汇总成一张确认卡。 */
+            async function estimateKbBatch(docs) {
+                const model = String(latest.current.kbAiModel || "");
+                patchState({
+                    kbUploading: "批量预估（" + String(docs.length) + " 份）", actionError: "", kbUploadNote: "",
+                    kbEstimate: null, kbPaused: null, kbProgress: null,
+                });
+                const rows = [];
+                for (const doc of docs) {
+                    const content = kbDocContent(doc);
+                    if (content === null) {
+                        rows.push({ doc: doc, error: "内容已不在内存里" });
+                        continue;
+                    }
+                    try {
+                        // 预估也带 ocr:'auto'：只读合并只回答「哪些页缺文本层」，
+                        // 真正的识别要等用户确认之后才发生（不替用户花钱）。
+                        const result = await kbUploadRequest(Object.assign({}, content, {
+                            name: doc.name, folder: doc.folder,
+                            ai: true, aiModel: model, aiEstimate: true, aiResume: false,
+                            ocr: "auto",
+                        }));
+                        rows.push({ doc: doc, result: result });
+                    } catch (error) {
+                        rows.push({ doc: doc, error: String(error && error.message ? error.message : error) });
+                    }
+                }
+                const failed = rows.filter((row) => row.error);
+                if (failed.length > 0) {
+                    patchState({
+                        kbUploading: "", actionError: "批量预估失败：" + failed
+                            .map((row) => row.doc.name + "（" + row.error + "）").join("；"),
+                    });
+                    return;
+                }
+                const aggregate = kbAggregateRows(rows);
+                // 整批都是扫描件：正文要等识别后才存在，现在报 $0 会误导。
+                if (rows.every((row) => row.result && row.result.ocrNeeded === true)) {
+                    aggregate.estimate.price = {
+                        known: false,
+                        reason: "扫描件：确认后会先识别文字，模型费用要按识别出来的正文再算（识别费用另计）。",
+                    };
+                }
+                kbAiPendingRef.current = {
+                    batchDocs: docs.map((doc) => ({ key: doc.key, groupKey: doc.groupKey, name: doc.name, folder: doc.folder })),
+                    name: "批量 " + String(docs.length) + " 份", aiModel: model, folder: "",
+                };
+                const ocrPages = rows.reduce((sum, row) => {
+                    const candidates = row.result && row.result.merged && Array.isArray(row.result.merged.ocrCandidates)
+                        ? row.result.merged.ocrCandidates : [];
+                    return sum + candidates.reduce((one, item) => one + (Number(item.pages) || 0), 0);
+                }, 0);
+                patchState({
+                    kbUploading: "",
+                    kbEstimate: {
+                        name: docs.length === 1 ? String(docs[0].name || "") : "批量 · " + String(docs.length) + " 份文件",
+                        chars: aggregate.chars,
+                        folder: docs.length === 1 ? String(docs[0].folder || "") : "",
+                        aiModel: model,
+                        estimate: aggregate.estimate,
+                        note: (docs.length === 1
+                            ? "确认后先识别缺失的文本层（如有），再切片与摘要，写成一条文档。"
+                            : "确认后按顺序逐份处理：缺文本层的页先识别文字，再切片与摘要，最后每份各写成一条文档。")
+                            + (ocrPages > 0 ? "其中 " + String(ocrPages) + " 页没有文本层，会先自动识别（识别费用另计）。" : ""),
+                        ai: aggregate.ai,
+                        duplicate: rows.every((row) => row.result && row.result.duplicate === true),
+                        groupKey: "",
+                        groupCount: 0,
+                        ocrPages: ocrPages,
+                        batchRows: rows.map((row) => ({
+                            name: row.doc.name,
+                            calls: Number(row.result.estimate && row.result.estimate.calls) || 0,
+                            chars: Number(row.result.chars) || 0,
+                            parts: row.doc.parts,
+                            ocrPages: (row.result && row.result.merged && Array.isArray(row.result.merged.ocrCandidates)
+                                ? row.result.merged.ocrCandidates.reduce((one, item) => one + (Number(item.pages) || 0), 0)
+                                : 0),
+                        })),
+                    },
+                });
+            }
+            /**
+             * 加完文件就预估：批量与分片组不再要求先点「全部入库」。
+             * 单份小文件仍保留「点入库才预估」—— 那张卡的正文还在内存里，用户可以
+             * 先看预览再决定，不会被一次自动请求牵着走。
+             */
+            async function autoEstimateKbBatch(docs) {
+                if (!Array.isArray(docs) || docs.length === 0) return;
+                const pausedNow = latest.current.kbPaused;
+                if (pausedNow !== null && typeof pausedNow === "object") return;
+                if (latest.current.kbAi !== true) {
+                    // 没开模型：仍然给一张确认卡（说明「不调用模型」），一键入库。
+                    const chars = docs.reduce((sum, doc) => sum + (Number(doc.chars) || 0), 0);
+                    const pendingDocs = docs.map((doc) => ({ key: doc.key, groupKey: doc.groupKey, name: doc.name, folder: doc.folder }));
+                    kbAiPendingRef.current = { batchDocs: pendingDocs, name: "批量 " + String(docs.length) + " 份", aiModel: "", folder: "" };
+                    patchState({
+                        kbEstimate: {
+                            name: docs.length === 1 ? String(docs[0].name || "") : "批量 · " + String(docs.length) + " 份文件",
+                            chars: chars,
+                            folder: "",
+                            aiModel: "",
+                            estimate: null,
+                            note: "没有启用模型：确认后按确定性切块入库，不调用模型。",
+                            ai: null,
+                            duplicate: false,
+                            groupKey: "",
+                            groupCount: 0,
+                            batchRows: docs.map((doc) => ({ name: doc.name, calls: 0, chars: Number(doc.chars) || 0, parts: doc.parts })),
+                        },
+                    });
+                    return;
+                }
+                await estimateKbBatch(docs);
+            }
+            /**
+             * 预览卡变了就重算预估（第一百一十六轮）。
+             *
+             * 预估是「当前这些文件」的价格：加一张、移除一张都要跟着变。没有卡了就
+             * 把预估与待入队一起收掉，免得点确认去跑一批已经不存在的文件。
+             */
+            function kbRefreshAutoEstimate() {
+                const docs = kbBatchDocs();
+                if (docs.length === 0) {
+                    kbAiPendingRef.current = null;
+                    patchState({ kbEstimate: null, kbProgress: null });
+                    return;
+                }
+                autoEstimateKbBatch(docs);
+            }
+            /** 「全部入库」入口：开了 AI 先逐份纯预估再确认；没开就按序直接跑。 */
+            async function startKbBatch() {
+                if (String(latest.current.kbUploading || "") !== "") return;
+                const docs = kbBatchDocs();
+                if (docs.length === 0) {
+                    patchState({ actionError: "没有可以入库的预览卡：损坏 / 不支持 / 未预览的卡不参与批量。" });
+                    return;
+                }
+                const pausedNow = latest.current.kbPaused;
+                if (pausedNow !== null && typeof pausedNow === "object") {
+                    patchState({ actionError: "已有暂停的入库任务：请先「继续入库」或「取消暂停」。" });
+                    return;
+                }
+                if (latest.current.kbAi !== true) {
+                    await runKbBatch(docs.map((doc) => ({ key: doc.key, groupKey: doc.groupKey, name: doc.name, folder: doc.folder })));
+                    return;
+                }
+                await estimateKbBatch(docs);
+            }
+            /** 批量执行：逐份流式入库，进度条按「第 i/N 份」折算。 */
+            async function runKbBatch(docs, modelOverride = null) {
+                const total = docs.length;
+                const receipts = [];
+                const useAi = latest.current.kbAi === true;
+                const model = modelOverride === null || modelOverride === undefined
+                    ? String(latest.current.kbAiModel || "") : String(modelOverride);
+                for (let at = 0; at < total; at += 1) {
+                    const doc = docs[at];
+                    const content = kbDocContent(doc);
+                    if (content === null) {
+                        receipts.push(doc.name + "：内容已不在内存里，已跳过");
+                        continue;
+                    }
+                    const queue = { index: at + 1, total: total };
+                    patchState({
+                        kbUploading: doc.name, actionError: "", kbUploadNote: "",
+                        kbProgress: { phase: "upload", queue: queue },
+                    });
+                    const onProgress = (event) => {
+                        const phase = String(event.phase || "model");
+                        patchState({ kbProgress: {
+                            phase: phase,
+                            doneBatches: Number(event.doneBatches) || 0,
+                            totalBatches: Number(event.totalBatches) || 0,
+                            calls: Number(event.calls) || 0,
+                            degraded: Number(event.degraded) || 0,
+                            truncated: Number(event.truncated) || 0,
+                            ocrDone: phase === "ocr" ? Number(event.done) || 0 : 0,
+                            ocrTotal: phase === "ocr" ? Number(event.total) || 0 : 0,
+                            queue: queue,
+                        } });
+                    };
+                    try {
+                        const result = await kbUploadRequest(Object.assign({}, content, {
+                            name: doc.name, folder: doc.folder,
+                            ai: useAi, aiModel: model, aiEstimate: false, aiResume: false, stream: true,
+                            // 缺文本层的页由服务端自动识别后再合并；正文已经来自识别结果的
+                            // 文档保留 ocr:true，别把来源标记改成 auto。
+                            ocr: content.ocr === true ? true : "auto",
+                        }), { onProgress: onProgress });
+                        if (result && result.paused === true) {
+                            // 批量暂停：把这一份记成可续跑的任务，其余份还没有开始。
+                            kbAiPendingRef.current = Object.assign({
+                                name: doc.name, folder: doc.folder, aiModel: model, groupKey: doc.groupKey || "",
+                                ocr: "auto",
+                            }, content);
+                            patchState({
+                                kbUploading: "", kbProgress: null, kbEstimate: null,
+                                kbPaused: {
+                                    name: doc.name,
+                                    status: String(result.status || "paused"),
+                                    calls: Number(result.calls) || 0,
+                                    doneBatches: Number(result.doneBatches) || 0,
+                                    batches: Number(result.batches) || 0,
+                                    note: "批量停在第 " + String(at + 1) + "/" + String(total) + " 份："
+                                        + String(result.note || "") + "。其余 " + String(total - at - 1) + " 份还没开始。",
+                                    stateKey: String(result.stateKey || ""),
+                                },
+                                kbUploadNote: receipts.join("；"),
+                            });
+                            return;
+                        }
+                        receipts.push(kbIngestReceipt(doc.name, result, doc.folder));
+                        if (doc.groupKey) {
+                            patchState({ kbPreviews: kbDropStageGroup(doc.groupKey) });
+                        } else {
+                            delete kbPreviewDataRef.current[doc.key];
+                            const all = Array.isArray(latest.current.kbPreviews) ? latest.current.kbPreviews : [];
+                            patchState({ kbPreviews: all.filter((one) => one.key !== doc.key) });
+                        }
+                    } catch (error) {
+                        receipts.push(doc.name + "：入库失败（" + String(error && error.message ? error.message : error) + "）");
+                    }
+                }
+                kbAiPendingRef.current = null;
+                patchState({
+                    kbUploading: "", kbProgress: null, kbEstimate: null, kbBatch: null,
+                    kbUploadNote: "批量入库 " + String(total) + " 份：" + receipts.join("；"),
+                });
+                load({ kbMode: "docs", kbDoc: "", kbChunk: "", kbOffset: 0 });
             }
             function pickFiles() {
                 const input = document.querySelector("[data-kb-upload-input]");
@@ -9790,6 +10780,16 @@ window.__ModuleLoader__.load({
             async function runOcrPreview(item) {
                 const stored = kbPreviewDataRef.current[item.key];
                 let data = typeof stored === "string" ? stored : "";
+                // 分片卡（大 PDF）：正文在服务端暂存，点「识别文字」才取这一片回来。
+                if (data === "" && stored && stored.stage !== null && typeof stored.stage === "object"
+                    && typeof stored.stage.token === "string" && stored.stage.token !== "") {
+                    try {
+                        data = await kbStagePartRequest(stored.stage.token, stored.stage.index);
+                    } catch (error) {
+                        patchState({ actionError: "读暂存分片失败：" + String(error && error.message ? error.message : error) });
+                        return;
+                    }
+                }
                 if (data === "" && stored && stored.file) {
                     try {
                         data = await kbReadFileBase64(stored.file);
@@ -9912,12 +10912,20 @@ window.__ModuleLoader__.load({
             // 文本/PDF：给字符数、块数与开头一段；扫描件/图片：提示需要识别文字；
             // 损坏或不支持的格式：只说原因，不提供任何发送按钮。
             const kbPreviews = Array.isArray(state.kbPreviews) ? state.kbPreviews : [];
+            const kbBatchDocsNow = kbBatchDocs();
             const kbPreviewPanel = kbPreviews.length === 0 ? null : h("div", {
                 style: Object.assign({}, S.panel, { padding: "12px 14px" }), "data-kb-preview": "true",
             },
                 h("div", { style: S.panelTitle },
                     h("span", { style: S.panelTitleText }, "待入库 · " + String(kbPreviews.length) + " 份"),
-                    h("span", { style: S.panelNote }, "只是预览，还没有写入任何内容")),
+                    h("span", { style: S.panelNote }, "只是预览，还没有写入任何内容"),
+                    kbBatchDocsNow.length === 0 ? null : h("button", {
+                        type: "button", className: "om-btn", "data-kb-batch-ingest": "true",
+                        style: Object.assign({}, S.kbMode, { marginLeft: "auto" }),
+                        disabled: Boolean(state.kbUploading) || kbBatchDocsNow.length === 0,
+                        title: "按顺序入库全部预览卡；拆开的同一份 PDF 会合并成一条文档",
+                        onClick: () => { startKbBatch(); },
+                    }, "全部入库（" + String(kbBatchDocsNow.length) + " 份）")),
                 kbPreviews.map((item) => {
                     const kind = String(item.kind || "text");
                     // ocr：识别结果已经替换了卡上的正文（第一百零一轮补），与文本同一条
@@ -9925,11 +10933,27 @@ window.__ModuleLoader__.load({
                     const isText = kind === "text" || kind === "ocr";
                     // 图片可以显式入库（存缩略图与图片块）：服务端预览确认为 image 才给
                     // 「入库」；本地只登记了 File 的 >8 MB 卡（unknown）不行，它没有正文。
-                    const canIngest = isText || kind === "image";
+                    // 扫描件也能直接入库：服务端在写入前自动识别文字（ocr:'auto'），
+                    // 不再要求先点一次「识别文字」再点一次「入库」。
+                    const canIngest = isText || kind === "image" || kind === "scan";
                     // 显式 OCR 的入口只由类型能力决定，不由体积决定：8–24 MB 的扫描件
                     // 在卡上是 unknown（没判定文本层），同样能点「识别文字」。
                     const canOcr = item.ocrEligible === true
                         || kind === "scan" || kind === "image" || kind === "unknown";
+                    // 分片卡（第一百一十五轮）：一本 PDF 拆成 N 张，但只该有「一条文档」。
+                    // 入库按钮只留在第一张（点它就合并整组），其余卡只显示「同一份文档」。
+                    const stageGroup = String(item.stageGroup || "");
+                    const grouped = stageGroup !== "";
+                    const partIndex = Number(item.partIndex) || 0;
+                    const groupCount = Number(item.stageCount) || 0;
+                    // 分片组统一走上方预估卡的一次确认：卡上不再有第二个入口，
+                    // 否则「先点一份、再点合并」又回到原来那套乱流程。
+                    // 已经进入预估卡的文件，卡上的「入库」不再另起一张预估，而是直接
+                    // 确认那张卡（见 ingestPreview）：两个入口指向同一次确认，按钮不消失。
+                    const estimateNames = new Set((Array.isArray(state.kbEstimate && state.kbEstimate.batchRows)
+                        ? state.kbEstimate.batchRows : []).map((row) => String(row && row.name || "")));
+                    const showIngest = grouped ? false : canIngest;
+                    const showOcr = grouped ? false : canOcr;
                     return h("div", {
                         key: item.key,
                         style: { borderTop: "1px solid " + M.stroke, paddingTop: "8px", marginTop: "8px" },
@@ -9949,17 +10973,29 @@ window.__ModuleLoader__.load({
                                                             : kind,
                                 (humanBytes(item.bytes) === null ? "—" : humanBytes(item.bytes)),
                                 isText ? String(item.chars || 0) + " 字 · " + String(item.chunks || 0) + " 块" : null,
+                                // 页范围（第一百一十三轮）：分片通道与 8–24 MB 拆分都会写 pageFrom / pageTo；
+                                // 名字里也带页范围，这里再给一枚徽标，卡片长时就还能一眼看出顺序。
+                                Number(item.pageFrom) > 0
+                                    ? "第 " + String(item.pageFrom) + (Number(item.pageTo) > Number(item.pageFrom) ? "–" + String(item.pageTo) : "") + " 页"
+                                    : null,
+                                grouped && partIndex === 0
+                                    ? "同一份文档 · " + String(groupCount || 1) + " 段"
+                                    : null,
                             ] }),
                             h("span", { style: { flex: "1 1 160px", minWidth: 0, color: M.textSecondary, overflow: "hidden", textOverflow: "ellipsis" } }, String(item.name || "")),
-                            canIngest
+                            showIngest
                                 ? h("button", {
                                     type: "button", className: "om-btn om-primary", style: S.memPrimary,
                                     "data-kb-preview-ingest": String(item.name || ""),
+                                    "data-kb-preview-merge": grouped ? "true" : undefined,
                                     disabled: Boolean(state.kbUploading),
+                                    title: grouped ? "把这一组分片按页序合并成一条文档再入库" : undefined,
                                     onClick: () => { ingestPreview(item); },
-                                }, state.kbUploading === item.name ? "入库中…" : "入库")
+                                }, state.kbUploading === (grouped ? String(item.stageSource || item.name || "") : item.name)
+                                    ? "入库中…"
+                                    : (grouped ? "合并入库（" + String(groupCount || 1) + " 段）" : "入库"))
                                 : null,
-                            canOcr
+                            showOcr
                                 ? h("button", {
                                     type: "button", className: "om-btn", style: S.kbMode,
                                     "data-kb-preview-ocr": String(item.name || ""),
@@ -9973,6 +11009,9 @@ window.__ModuleLoader__.load({
                                 onClick: () => {
                                     delete kbPreviewDataRef.current[item.key];
                                     patchState({ kbPreviews: (Array.isArray(latest.current.kbPreviews) ? latest.current.kbPreviews : []).filter((one) => one.key !== item.key) });
+                                    // 预估卡是按「还在卡上的文件」算的：移除一张就重算，
+                                    // 否则确认后会漏掉刚移除的那份（或算着已不存在的那份）。
+                                    kbRefreshAutoEstimate();
                                 },
                             }, "移除")),
                         // 有「入库」或「识别文字」才有目标可讲：损坏 / 不支持 / 太大的卡
@@ -9984,6 +11023,11 @@ window.__ModuleLoader__.load({
                             }, (canIngest ? "入库目标：" : "识别后存笔记会进入：")
                                 + "「" + (String(item.folder || "") === "" ? "全部文档" : String(item.folder)) + "」")
                             : null,
+                        grouped
+                            ? h("div", { style: Object.assign({}, S.note, { color: M.textSecondary }), "data-kb-preview-group-note": "true" },
+                                "这份文件拆成了 " + String(groupCount || 1) + " 段，但只写一条文档：点上方预估卡里的「开始批量入库」一次完成；"
+                                + "缺文本层的段会自动识别文字，再按页序合并。")
+                            : null,
                         String(item.note || "") === ""
                             ? null
                             : h("div", { style: Object.assign({}, S.note, { color: M.caption }), "data-kb-preview-note": "true" }, String(item.note)),
@@ -9992,6 +11036,44 @@ window.__ModuleLoader__.load({
                                 String(item.head) + (item.truncated ? "\n…（预览到这里，入库才是全文）" : ""))
                             : null);
                 }));
+            // 补向量（第一百一十九轮）：只补缺的块。一次 200 块，按钮上的数字跟着减；
+            // 本机推理冷启动可能要等一两分钟，按钮按下后进度条会先显示「正在补向量…」。
+            const kbEmbeddingStats = data && data.kbEmbedding && typeof data.kbEmbedding === "object" ? data.kbEmbedding : null;
+            const sysEmbedPending = kbEmbeddingStats === null ? null : finite(kbEmbeddingStats.pending);
+            const kbEmbedMissing = () => {
+                if (String(latest.current.kbUploading || "") !== "") return;
+                if (typeof fetch !== "function") {
+                    patchState({ actionError: "当前环境没有 fetch，补不了向量（这一格只在浏览器里工作）。" });
+                    return;
+                }
+                patchState({ actionError: "", kbUploadNote: "", kbProgress: { phase: "embed" } });
+                fetch(MEMORY_MUTATE_PATH, {
+                    method: "POST",
+                    headers: { "content-type": "application/json", accept: "application/json" },
+                    body: JSON.stringify({ action: "kb-embed", limit: 200 }),
+                }).then((response) => Promise.resolve(response && typeof response.json === "function" ? response.json() : null)
+                    .then((body) => ({ status: response.status, body: body }), () => ({ status: response.status, body: null })))
+                    .then((parsed) => {
+                        const body = parsed.body;
+                        if (body === null || typeof body !== "object" || body.ok !== true) {
+                            throw new Error(body && body.error ? String(body.error) : ("HTTP " + String(parsed.status || "?")));
+                        }
+                        const result = body.result && typeof body.result === "object" ? body.result : {};
+                        const embedded = Number(result.embedded) || 0;
+                        const pending = Number(result.pending) || 0;
+                        const bits = [embedded > 0 ? "补向量：已补 " + String(embedded) + " 块" : "补向量：这次没补到块"];
+                        if (pending > 0) bits.push("还缺 " + String(pending) + " 块，再点一次继续");
+                        else bits.push("全库已就绪");
+                        if (String(result.error || "") !== "") bits.push("原因：" + String(result.error));
+                        patchState({ kbProgress: null, kbUploadNote: bits.join(" · "), actionError: "" });
+                        load();
+                    })
+                    .catch((error) => patchState({
+                        kbProgress: null,
+                        actionError: "补向量失败：" + String(error && error.message ? error.message : error),
+                    }));
+            };
+
             const kbToolbar = h("div", { style: S.kbBar, "data-kb-bar": "true" },
                 h("div", { style: S.kbModeTrack, role: "group", "aria-label": "知识库看法" },
                     kbModeButton("docs", "文档（" + (finite(counts.kb) === null ? "—" : counts.kb) + "）"),
@@ -10029,6 +11111,16 @@ window.__ModuleLoader__.load({
                         "data-kb-search-clear": "true",
                         onClick: () => { load({ appliedKb: "", kbQuery: "", kbDoc: "", kbChunk: "", query: "" }); scrollPanelTop(); },
                     }, "清空检索")
+                    : null,
+                sysEmbedPending !== null && sysEmbedPending > 0
+                    ? h("button", {
+                        type: "button", className: "om-btn",
+                        style: { marginLeft: "auto", fontSize: "11px" },
+                        "data-kb-embed-run": "true",
+                        disabled: String(state.kbUploading || "") !== "",
+                        title: "给还没有向量的块补向量（本机推理或远端通道）",
+                        onClick: kbEmbedMissing,
+                    }, "补向量（" + String(sysEmbedPending) + " 块）")
                     : null,
             );
 
@@ -10134,6 +11226,91 @@ window.__ModuleLoader__.load({
                     text: text, chunkIds: selectedKbIds,
                 });
             };
+            /**
+             * 两块相似度（第一百一十三轮）：只算「选中的这两块」。
+             *
+             * 词法 Jaccard 与向量余弦都由服务端算（kb-compare）：面板不重复实现分词与
+             * 归一化，也不把两条向量搬到浏览器里。无向量时如实显示原因，不拿 0 冒充。
+             */
+            const runKbCompare = () => {
+                const ids = selectedKbIds;
+                if (ids.length !== 2) { patchState({ actionError: "测相似度要正好选两块。" }); return; }
+                if (typeof fetch !== "function") { patchState({ actionError: "当前环境没有 fetch，无法比较（这一格只在浏览器里工作）。" }); return; }
+                patchState({ actionError: "", kbCompare: { loading: true, a: null, b: null, lexical: null, vector: null, error: "" } });
+                fetch(MEMORY_MUTATE_PATH, {
+                    method: "POST",
+                    headers: { "content-type": "application/json", accept: "application/json" },
+                    body: JSON.stringify({ action: "kb-compare", a: ids[0], b: ids[1] }),
+                }).then((response) => Promise.resolve(response && typeof response.json === "function" ? response.json() : null)
+                    .then((body) => ({ status: response.status, body: body }), () => ({ status: response.status, body: null })))
+                    .then((parsed) => {
+                        const body = parsed.body;
+                        if (body === null || typeof body !== "object" || body.ok !== true) {
+                            throw new Error(body && body.error ? String(body.error) : ("HTTP " + String(parsed.status || "?")));
+                        }
+                        const result = body.result && typeof body.result === "object" ? body.result : {};
+                        patchState({ kbCompare: {
+                            loading: false,
+                            a: result.a || null,
+                            b: result.b || null,
+                            lexical: result.lexical || null,
+                            vector: result.vector || null,
+                            error: "",
+                        } });
+                    })
+                    .catch((error) => patchState({ kbCompare: {
+                        loading: false, a: null, b: null, lexical: null, vector: null,
+                        error: "比较失败：" + String(error && error.message ? error.message : error),
+                    } }));
+            };
+            const kbCompareView = state.kbCompare === null ? null : h("div", {
+                style: S.editor, "data-kb-compare": "true",
+            },
+                h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+                    h("div", { style: Object.assign({}, S.editorTitle, { flex: "1 1 auto" }) }, "两块相似度"),
+                    h("button", {
+                        type: "button", className: "om-btn", style: S.ghostButton, "data-kb-compare-close": "true",
+                        onClick: () => patchState({ kbCompare: null }),
+                    }, "关闭")),
+                state.kbCompare.loading === true
+                    ? h("div", { style: dim(T.note), "data-kb-compare-loading": "true" }, "正在算这两块的词法与向量相似度…")
+                    : state.kbCompare.error
+                        ? h("div", { style: S.editorError, "data-kb-compare-error": "true" }, String(state.kbCompare.error))
+                        : h("div", null,
+                            (() => {
+                                const one = state.kbCompare.a;
+                                const two = state.kbCompare.b;
+                                if (one === null || two === null) return null;
+                                return h("div", { style: S.kbDocMeta, "data-kb-compare-pair": "true" },
+                                    "A · 第 " + String(one.n || 1) + " 块 · " + String(one.docPath || one.docId || "")
+                                    + "　↔　B · 第 " + String(two.n || 1) + " 块 · " + String(two.docPath || two.docId || ""));
+                            })(),
+                            (() => {
+                                const lexical = state.kbCompare.lexical;
+                                if (lexical === null || typeof lexical !== "object") return null;
+                                const score = Math.max(0, Math.min(1, Number(lexical.score) || 0));
+                                return h("div", { style: S.kbDocMeta, "data-kb-compare-lexical": String(score) },
+                                    "词法 Jaccard " + score.toFixed(3) + "（共同 " + String(lexical.shared || 0)
+                                    + " / 并集 " + String(lexical.union || 0) + " 个词）");
+                            })(),
+                            (() => {
+                                const vector = state.kbCompare.vector;
+                                if (vector === null || typeof vector !== "object") return null;
+                                if (vector.available === true) {
+                                    const score = Number(vector.score) || 0;
+                                    return h("div", { style: S.kbDocMeta, "data-kb-compare-vector": String(score) },
+                                        "向量余弦 " + score.toFixed(3) + "（" + String(vector.dim || "?") + " 维，"
+                                        + String(vector.model || "未知模型") + "）");
+                                }
+                                const reason = String(vector.reason || "missing");
+                                const why = reason === "dim" ? "两块的向量维度不一致（换过模型，需要重建索引）"
+                                    : reason === "index" ? "这次打不开向量索引"
+                                        : "至少有一块还没有向量（先点「补向量」）";
+                                return h("div", { style: Object.assign({}, S.kbDocMeta, { color: M.warn }), "data-kb-compare-vector-missing": reason },
+                                    "向量：" + why);
+                            })(),
+                        ),
+            );
             const kbSummaryPanel = state.kbSummary === null ? null : h("div", { style: S.editor, "data-kb-summary-editor": "true" },
                 h("div", { style: S.editorTitle }, "把选中的 " + selectedKbIds.length + " 块合成摘要块"),
                 h("label", { style: S.editorLabel }, "标题",
@@ -10271,6 +11448,26 @@ window.__ModuleLoader__.load({
                 kbRelatedList,
             );
 
+            // 块清单的分页窗口（第一百二十轮）：页码只活在界面上，不发给服务端——
+            // kb-read 一次就带回全部块，这里只决定铺多少张卡，免得长文档把首屏占满。
+            const kbChunkCount = kbDocChunks.length;
+            const kbChunkPageSize = KB_CHUNK_PAGE_SIZES.indexOf(Number(state.kbChunkPageSize)) >= 0
+                ? Number(state.kbChunkPageSize) : KB_CHUNK_PAGE_DEFAULT;
+            const kbChunkPages = Math.max(1, Math.ceil(kbChunkCount / kbChunkPageSize));
+            const kbChunkPage = Math.min(Math.max(1, Number(state.kbChunkPage) || 1), kbChunkPages);
+            const kbChunkFrom = (kbChunkPage - 1) * kbChunkPageSize;
+            const kbChunkSlice = kbDocChunks.slice(kbChunkFrom, kbChunkFrom + kbChunkPageSize);
+            const kbChunksOpen = state.kbChunksOpen !== false;
+            const kbChunkGo = (page) => {
+                patchState({
+                    kbChunkPage: Math.min(Math.max(1, page), kbChunkPages),
+                    // 换页就收起正在读的正文：否则它跟着旧块号留在新一页里，看起来像串行。
+                    kbChunk: "", kbRelated: "",
+                });
+                // 翻页按钮在清单底部：不把面板带回顶部，读者会落在新一页的末尾。
+                scrollPanelTop();
+            };
+
             const kbChunkList = kbDocData === null ? null : h("div", null,
                 // 多块选择（第八十五轮）：摘要块的原料是「选中的这几块」，所以选择态
                 // 与「读正文」分开 —— 勾选不会切走当前正文，读正文也不会清掉勾选。
@@ -10282,6 +11479,14 @@ window.__ModuleLoader__.load({
                         disabled: selectedKbIds.length < 2,
                         onClick: () => patchState({ kbSummary: { title: "", text: "" }, actionError: "" }),
                     }, "合成摘要"),
+                    // 相似度对比（第一百一十三轮）：正好两块才有意义；结果面板在清单上方，
+                    // 不打断勾选，也不自动重算（换选择后需要再点一次）。
+                    h("button", {
+                        type: "button", className: "om-btn", style: S.ghostButton,
+                        "data-kb-compare-run": "true",
+                        disabled: selectedKbIds.length !== 2,
+                        onClick: runKbCompare,
+                    }, "测相似度"),
                     selectedKbIds.length > 0
                         ? h("button", {
                             type: "button", className: "om-btn", style: S.ghostButton,
@@ -10290,38 +11495,96 @@ window.__ModuleLoader__.load({
                         }, "清空选择")
                         : null),
                 kbSummaryPanel,
-                kbDocChunks.length === 0
+                kbCompareView,
+                kbChunkCount === 0
                     ? h("div", { style: S.emptyState, "data-kb-chunks-empty": "true" },
                         h("div", { style: S.emptyTitle }, "这份文档没有可读的块。"),
                         h("div", { style: S.emptyHint }, "块文件可能缺失或损坏，服务端的 kb-read 会给出具体原因。"))
-                    : h("div", { style: S.browserList, "data-kb-chunks": "true" }, kbDocChunks.map((chunk) => {
-                        const selected = String(state.kbChunk) === String(chunk.id);
-                        const checked = state.kbSelected[String(chunk.id)] === true;
-                        const card = h("div", {
-                            key: String(chunk.id),
-                            style: Object.assign({}, S.browserItem, { cursor: "pointer" }, selected ? S.kbChunkCardOn : {}),
-                            "data-kb-chunk": String(chunk.id),
-                            onClick: () => {
-                                load({ kbDoc: String(kbDocData.docId || state.kbDoc), kbChunk: String(chunk.id), kbRelated: "" });
+                    : h("div", { "data-kb-chunks-panel": "true" },
+                        // 抬头一直在：折叠时用户仍知道这份文档有多少块、看到的是第几段。
+                        h("div", { style: Object.assign({}, S.kbDocHead, { marginBottom: "6px" }), "data-kb-chunks-head": "true" },
+                            h("div", { style: { minWidth: 0, flex: "1 1 220px" } },
+                                h("div", { style: S.kbDocTitle }, "块清单 · 共 " + String(kbChunkCount) + " 块"),
+                                h("div", { style: S.kbDocMeta }, kbChunksOpen
+                                    ? "第 " + String(kbChunkFrom + 1) + "–" + String(Math.min(kbChunkFrom + kbChunkPageSize, kbChunkCount)) + " 块"
+                                        + (kbChunkPages > 1 ? " · 第 " + String(kbChunkPage) + "/" + String(kbChunkPages) + " 页" : "")
+                                    : "已折叠；选择与摘要结果仍然保留")),
+                            h("button", {
+                                type: "button", className: "om-btn", style: S.kbBack,
+                                "data-kb-chunks-toggle": "true",
+                                onClick: () => patchState({ kbChunksOpen: !kbChunksOpen }),
+                            }, kbChunksOpen ? "折叠" : "展开"),
+                            kbChunksOpen && kbChunkCount > kbChunkPageSize
+                                ? h("select", {
+                                    style: S.editorInput, "data-kb-chunks-page-size": "true",
+                                    value: String(kbChunkPageSize),
+                                    "aria-label": "每页显示多少块",
+                                    onChange: (event) => {
+                                        patchState({
+                                            kbChunkPageSize: Number(event.target.value) || KB_CHUNK_PAGE_DEFAULT,
+                                            kbChunkPage: 1, kbChunk: "", kbRelated: "",
+                                        });
+                                        scrollPanelTop();
+                                    },
+                                }, KB_CHUNK_PAGE_SIZES.map((size) => h("option", { key: String(size), value: String(size) }, String(size) + " 块/页")))
+                                : null),
+                        kbChunksOpen
+                            ? h("div", { style: S.browserList, "data-kb-chunks": "true" }, kbChunkSlice.map((chunk, offset) => {
+                                const selected = String(state.kbChunk) === String(chunk.id);
+                                const checked = state.kbSelected[String(chunk.id)] === true;
+                                const chunkPage = Math.floor((kbChunkFrom + offset) / kbChunkPageSize) + 1;
+                                const card = h("div", {
+                                    key: String(chunk.id),
+                                    style: Object.assign({}, S.browserItem, { cursor: "pointer" }, selected ? S.kbChunkCardOn : {}),
+                                    "data-kb-chunk": String(chunk.id),
+                                    onClick: () => {
+                                        load({
+                                            kbDoc: String(kbDocData.docId || state.kbDoc),
+                                            kbChunk: String(chunk.id), kbChunkPage: chunkPage, kbRelated: "",
+                                        });
+                                    },
+                                },
+                                    h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+                                        h("input", {
+                                            type: "checkbox", checked: checked,
+                                            "data-kb-select": String(chunk.id),
+                                            "aria-label": "选中第 " + String(chunk.n || 1) + " 块用于摘要",
+                                            onClick: (event) => { if (event && typeof event.stopPropagation === "function") event.stopPropagation(); },
+                                            onChange: () => toggleKbSelected(String(chunk.id)),
+                                        }),
+                                        h(Badges, { items: [
+                                            "第 " + String(chunk.n || 1) + " 块",
+                                            String(chunk.chars || 0) + " 字",
+                                            // 向量状态（第一百一十三轮）：字段缺省说明服务端是旧版或索引打不开，
+                                            // 这时不显示，而不是把「不知道」画成「没有向量」。
+                                            chunk.embedded === true ? "有向量" : chunk.embedded === false ? "无向量" : "",
+                                        ] })),
+                                    h("div", { style: S.kbDocTitle }, String(chunk.header || chunk.outline || "（无块头）")),
+                                    h("div", { style: S.kbDocMeta }, String(chunk.spanText || "")),
+                                );
+                                // 正文紧跟在选中的卡片下面：点哪一块，正文就在哪一块下面展开。
+                                return selected && kbChunkData !== null
+                                    ? h(React.Fragment, { key: String(chunk.id) + "-row" }, card, kbChunkView(kbChunkData))
+                                    : card;
+                            }))
+                            : null,
+                        kbChunksOpen && kbChunkPages > 1
+                            ? h("div", {
+                                style: { display: "flex", alignItems: "center", justifyContent: "flex-end", gap: "8px", padding: "8px 0" },
+                                "data-kb-chunks-pager": "true",
                             },
-                        },
-                            h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
-                                h("input", {
-                                    type: "checkbox", checked: checked,
-                                    "data-kb-select": String(chunk.id),
-                                    "aria-label": "选中第 " + String(chunk.n || 1) + " 块用于摘要",
-                                    onClick: (event) => { if (event && typeof event.stopPropagation === "function") event.stopPropagation(); },
-                                    onChange: () => toggleKbSelected(String(chunk.id)),
-                                }),
-                                h(Badges, { items: ["第 " + String(chunk.n || 1) + " 块", String(chunk.chars || 0) + " 字"] })),
-                            h("div", { style: S.kbDocTitle }, String(chunk.header || chunk.outline || "（无块头）")),
-                            h("div", { style: S.kbDocMeta }, String(chunk.spanText || "")),
-                        );
-                        // 正文紧跟在选中的卡片下面：点哪一块，正文就在哪一块下面展开。
-                        return selected && kbChunkData !== null
-                            ? h(React.Fragment, { key: String(chunk.id) + "-row" }, card, kbChunkView(kbChunkData))
-                            : card;
-                    })),
+                                h("button", {
+                                    type: "button", className: "om-btn", style: S.kbBack,
+                                    "data-kb-chunks-prev": "true", disabled: kbChunkPage <= 1,
+                                    onClick: () => kbChunkGo(kbChunkPage - 1),
+                                }, "上一页"),
+                                h("span", { style: S.kbDocMeta }, String(kbChunkPage) + " / " + String(kbChunkPages)),
+                                h("button", {
+                                    type: "button", className: "om-btn", style: S.kbBack,
+                                    "data-kb-chunks-next": "true", disabled: kbChunkPage >= kbChunkPages,
+                                    onClick: () => kbChunkGo(kbChunkPage + 1),
+                                }, "下一页"))
+                            : null),
             );
 
             const kbSearchView = kbSearchData === null
@@ -10540,15 +11803,17 @@ window.__ModuleLoader__.load({
                 kbAiBar,
                 kbUploadNote,
                 kbEstimatePanel,
-                kbPausedPanel,
-                kbToolbar,
-                kbPreviewPanel,
-                ocrPanel,
+                // 进度条紧跟预估卡（第一百一十五轮）：它描述的就是这次「按此入库」的进行状态，
+                // 放在预览面板之后会让人以为那是另一件事。
                 state.kbUploading
                     ? (kbProgressBar === null
                         ? h("div", { style: Object.assign({}, dim(T.note), { padding: "6px 0" }), "data-kb-uploading": "true" }, "正在处理 " + String(state.kbUploading) + "（抽取 → 切片 → 只留块与图片）…")
                         : kbProgressBar)
                     : null,
+                kbPausedPanel,
+                kbToolbar,
+                kbPreviewPanel,
+                ocrPanel,
                 state.actionError && state.editor === null
                     ? h("div", { style: S.editorError, "data-memory-action-error": "true" }, String(state.actionError))
                     : null,
@@ -10590,7 +11855,8 @@ window.__ModuleLoader__.load({
                 // 换浏览层 / 筛选时，新建文件夹条不该跟着留在新位置。
                 // 清掉文字检索（patch 把 galleryApplied 置空）时，顶部输入框也要一起复位：
                 // 否则框里还留着旧词，下一次回车又按旧词查一遍。
-                const merged = Object.assign({ galleryFolderNewOpen: false, galleryFolderName: "" }, patch);
+                // 筛选 / 换文件夹 / 清检索都从第一页开始；只有翻页函数会显式带 offset。
+                const merged = Object.assign({ galleryFolderNewOpen: false, galleryFolderName: "", galleryOffset: 0 }, patch);
                 if (Object.prototype.hasOwnProperty.call(patch || {}, "galleryApplied")
                     && String(patch.galleryApplied || "") === "") merged.query = "";
                 if (patch && patch.galleryImageSearch === true) {
@@ -10609,6 +11875,25 @@ window.__ModuleLoader__.load({
                     merged.gallerySortDir = "desc";
                 }
                 loadGallery(merged);
+                scrollPanelTop();
+            }
+            /** 图库翻页：只改 offset，保留文件夹 / 检索 / 排序条件。 */
+            function galleryGoPage(offset) {
+                const body = latest.current.galleryData && latest.current.galleryData.ok === true ? latest.current.galleryData : null;
+                const total = body && Number.isFinite(Number(body.total)) ? Number(body.total) : 0;
+                const limit = GALLERY_PAGE_SIZES.indexOf(Number(latest.current.galleryLimit)) >= 0
+                    ? Number(latest.current.galleryLimit) : GALLERY_PAGE_DEFAULT;
+                const maxOffset = total === 0 ? 0 : Math.floor((total - 1) / limit) * limit;
+                const next = Math.max(0, Math.min(maxOffset, Math.trunc(Number(offset) || 0)));
+                if (next === Number(latest.current.galleryOffset || 0)) return;
+                loadGallery({ galleryOffset: next, gallerySelected: "", galleryDraft: null, galleryPreview: false });
+                scrollPanelTop();
+            }
+            /** 改每页张数：回到第一页，避免旧 offset 落在新页大小之外。 */
+            function galleryGoPageSize(size) {
+                const next = GALLERY_PAGE_SIZES.indexOf(Number(size)) >= 0 ? Number(size) : GALLERY_PAGE_DEFAULT;
+                if (next === Number(latest.current.galleryLimit || GALLERY_PAGE_DEFAULT)) return;
+                loadGallery({ galleryLimit: next, galleryOffset: 0, gallerySelected: "", galleryDraft: null, galleryPreview: false });
                 scrollPanelTop();
             }
             /**
@@ -10850,6 +12135,21 @@ window.__ModuleLoader__.load({
                     loadGalleryStatus();
                 });
             }
+            /** 把已入库的 AVIF 批量转 JPEG：新入库已经自动转，这个按钮补旧图。 */
+            function galleryConvertAvif() {
+                galleryAction("convert-avif", {}, {}).then((body) => {
+                    if (body !== null) {
+                        const failed = Array.isArray(body.failed) ? body.failed.length : 0;
+                        patchState({
+                            galleryNotice: "AVIF 转 JPEG：扫描 " + String(body.scanned ?? 0) + " 张，转换 " + String(body.converted ?? 0) + " 张"
+                                + (failed > 0 ? "，" + String(failed) + " 张失败（原图保留）" : "") + "。"
+                                + (body.note ? " " + String(body.note) : ""),
+                        });
+                    }
+                    loadGalleryStatus();
+                    loadGallery({});
+                });
+            }
             function gallerySearchByImage() {
                 const selected = latest.current.gallerySelected;
                 if (selected === "") { patchState({ galleryError: "先选一张图，再以它为查询图。" }); return; }
@@ -10904,6 +12204,18 @@ window.__ModuleLoader__.load({
             const gallerySearching = state.galleryImageSearch === true || String(state.galleryApplied || "") !== ""
                 || String(state.galleryTags || "") !== "" || String(state.galleryCategory || "") !== ""
                 || state.galleryFavorite === true;
+            // 服务端从第一百二十三轮起回 library{total,candidates,...}：空库、筛选后无候选、
+            // 有候选但零命中要分开说，否则用户只看得到一句「没有匹配」。
+            const gallerySearchLibrary = galleryDataObj && galleryDataObj.library && typeof galleryDataObj.library === "object"
+                ? galleryDataObj.library : null;
+            const gallerySearchLibraryTotal = gallerySearchLibrary && Number.isFinite(Number(gallerySearchLibrary.total))
+                ? Number(gallerySearchLibrary.total) : null;
+            const gallerySearchCandidates = gallerySearchLibrary && Number.isFinite(Number(gallerySearchLibrary.candidates))
+                ? Number(gallerySearchLibrary.candidates) : null;
+            const gallerySearchEmptyLibrary = gallerySearching
+                && (galleryDataObj?.reason === "empty-library" || gallerySearchLibraryTotal === 0);
+            const gallerySearchNoCandidates = gallerySearching && !gallerySearchEmptyLibrary
+                && (galleryDataObj?.reason === "no-candidates" || gallerySearchCandidates === 0);
             // 文件夹来自 status.folders（显式空目录也在里面）；旧响应只有字符串时也能画。
             const galleryFolderRows = (galleryStatusData !== null && Array.isArray(galleryStatusData.folders) ? galleryStatusData.folders : [])
                 .map((row) => (typeof row === "string"
@@ -11005,6 +12317,43 @@ window.__ModuleLoader__.load({
                 }
             }
             const galleryTruncated = galleryTotal > galleryAllItems.length;
+            const galleryPageLimit = galleryDataObj && Number.isFinite(Number(galleryDataObj.limit))
+                ? Math.max(1, Number(galleryDataObj.limit))
+                : (GALLERY_PAGE_SIZES.indexOf(Number(state.galleryLimit)) >= 0 ? Number(state.galleryLimit) : GALLERY_PAGE_DEFAULT);
+            const galleryPageOffset = galleryDataObj && Number.isFinite(Number(galleryDataObj.offset))
+                ? Math.max(0, Number(galleryDataObj.offset))
+                : (Number.isFinite(Number(state.galleryOffset)) ? Math.max(0, Number(state.galleryOffset)) : 0);
+            const galleryPageCount = Math.max(1, Math.ceil(galleryTotal / galleryPageLimit));
+            const galleryPageNo = Math.min(galleryPageCount, Math.floor(galleryPageOffset / galleryPageLimit) + 1);
+            // 每页大小不是默认值时即使只有一页也保留分页条：否则选成 96 后
+            // 条目不够两页、分页条消失，就再也没有入口改回 48。
+            const galleryHasPages = galleryPageCount > 1 || galleryPageLimit !== GALLERY_PAGE_DEFAULT;
+            const galleryPager = galleryHasPages
+                ? h("div", {
+                    style: { display: "flex", alignItems: "center", justifyContent: "flex-end", gap: "8px", flexWrap: "wrap", padding: "8px 0" },
+                    "data-gallery-pager": "true",
+                },
+                    h("span", { style: { fontSize: "11px", color: M.caption } }, "共 " + String(galleryTotal) + " 张"),
+                    h("button", {
+                        type: "button", className: "om-btn", style: S.kbBack,
+                        "data-gallery-prev": "true", disabled: galleryPageNo <= 1,
+                        onClick: () => galleryGoPage(galleryPageOffset - galleryPageLimit),
+                    }, "上一页"),
+                    h("span", { style: { fontSize: "11px", color: M.caption }, "data-gallery-page": String(galleryPageNo) }, String(galleryPageNo) + " / " + String(galleryPageCount)),
+                    h("button", {
+                        type: "button", className: "om-btn", style: S.kbBack,
+                        "data-gallery-next": "true", disabled: galleryPageNo >= galleryPageCount,
+                        onClick: () => galleryGoPage(galleryPageOffset + galleryPageLimit),
+                    }, "下一页"),
+                    h("label", { style: { display: "inline-flex", alignItems: "center", gap: "4px", fontSize: "11px", color: M.caption } },
+                        "每页",
+                        h("select", {
+                            className: "om-input", "data-gallery-page-size": "true",
+                            value: String(galleryPageLimit),
+                            onChange: (event) => galleryGoPageSize(event.target.value),
+                            style: Object.assign({}, S.input, { width: "66px", padding: "3px 6px" }),
+                        }, GALLERY_PAGE_SIZES.map((size) => h("option", { key: String(size), value: String(size) }, String(size) + " 张")))))
+                : null;
 
             const galleryCrumb = h("div", { style: S.kbCrumb, "data-gallery-crumb": String(galleryFolderNow || state.galleryApplied || state.galleryCategory || state.galleryTags || "") },
                 h("button", {
@@ -11165,7 +12514,7 @@ window.__ModuleLoader__.load({
                     onClick: galleryPickFiles,
                 }, state.galleryUploading ? ("上传中 · " + String(state.galleryUploading).slice(0, 12)) : "＋ 上传图片"),
                 h("input", {
-                    type: "file", accept: "image/png,image/jpeg,image/gif,image/webp", multiple: true,
+                    type: "file", accept: "image/png,image/jpeg,image/gif,image/webp,image/avif,.avif", multiple: true,
                     "data-gallery-upload-input": "true", style: { display: "none" },
                     onChange: (event) => {
                         const files = event && event.target && event.target.files;
@@ -11453,20 +12802,36 @@ window.__ModuleLoader__.load({
 
             const gallerySubfolderRows = galleryChildFolders.map(galleryFolderRow);
             const gallerySubfolderTiles = galleryChildFolders.map(galleryFolderTile);
+            const galleryEmptyTitle = gallerySearching
+                ? (gallerySearchEmptyLibrary
+                    ? "图库还是空的（0 张）。"
+                    : gallerySearchNoCandidates
+                        ? "当前筛选下没有图片。"
+                        : "没有匹配的图片。")
+                : galleryFolderOnly ? "这个文件夹还没有图片。" : "图库还是空的。";
+            const galleryEmptyHint = gallerySearching
+                ? (gallerySearchEmptyLibrary
+                    ? "图库是空的（0 张）：先上传图片或从工作目录导入；空库时任何检索词都不会有结果。"
+                    : gallerySearchNoCandidates
+                        ? "图库共 " + String(gallerySearchLibraryTotal ?? "?") + " 张，但都被标签 / 分类 / 收藏 / 文件夹筛选排除了；清掉筛选再搜。"
+                        : "扫了 " + String(gallerySearchCandidates ?? "?") + " 张候选，没有一张命中；换个词，或先确认已建文本向量 / 图文向量。")
+                : galleryFolderOnly
+                    ? "把图片移到这里，或点上方「＋ 上传图片」；左侧「全部图片」回到全部。"
+                    : "点工具条「＋ 上传图片」；上传只保存到图库目录。";
             const galleryEmpty = h("div", { style: S.emptyState, "data-gallery-empty": "true" },
                 h("div", { style: S.emptyGlyph }, "▧"),
-                h("div", { style: S.emptyTitle }, gallerySearching
-                    ? "没有匹配的图片。"
-                    : galleryFolderOnly ? "这个文件夹还没有图片。" : "图库还是空的。"),
-                h("div", { style: S.emptyHint }, gallerySearching
-                    ? "清掉筛选或换一个检索词；以图搜图要选一张图并允许内容发给模型。"
-                    : galleryFolderOnly
-                        ? "把图片移到这里，或点上方「＋ 上传图片」；左侧「全部图片」回到全部。"
-                        : "点工具条「＋ 上传图片」；上传只保存到图库目录。"),
+                h("div", { style: S.emptyTitle, "data-gallery-empty-kind": gallerySearchEmptyLibrary ? "empty-library" : gallerySearchNoCandidates ? "no-candidates" : gallerySearching ? "no-match" : "empty" }, galleryEmptyTitle),
+                h("div", { style: S.emptyHint }, galleryEmptyHint),
                 h("div", { style: { display: "flex", justifyContent: "center", gap: "8px", marginTop: "10px" } },
+                    gallerySearchEmptyLibrary
+                        ? h("button", {
+                            type: "button", className: "om-btn", style: S.kbIngestBtn,
+                            "data-gallery-empty-action": "upload", onClick: galleryPickFiles,
+                        }, "＋ 上传图片")
+                        : null,
                     gallerySearching
                         ? h("button", {
-                            type: "button", className: "om-btn", style: S.ghostButton,
+                            type: "button", className: "om-btn", style: gallerySearchEmptyLibrary ? S.ghostButton : S.kbIngestBtn,
                             "data-gallery-empty-action": "clear",
                             onClick: () => galleryLoadFilter({
                                 galleryApplied: "", galleryQuery: "", galleryTags: "", galleryCategory: "",
@@ -11478,21 +12843,22 @@ window.__ModuleLoader__.load({
                             type: "button", className: "om-btn", style: S.kbIngestBtn,
                             "data-gallery-empty-action": "upload", onClick: galleryPickFiles,
                         }, "＋ 上传图片")));
+            const galleryBody = state.galleryMode === "list"
+                ? h("div", { style: S.kbExplorerList, "data-gallery-list": "true", "data-gallery-view": "details" },
+                    galleryExplorerHead,
+                    gallerySubfolderRows,
+                    gallerySorted.map(galleryListItem),
+                    gallerySorted.length === 0
+                        ? h("div", { style: { padding: "10px 12px", fontSize: "11.5px", color: M.caption } }, "这个文件夹还没有直属图片；进入子文件夹，或点上方「＋ 上传图片」。")
+                        : null)
+                : h("div", { style: S.galleryGrid, "data-gallery-grid": "true" },
+                    gallerySubfolderTiles,
+                    gallerySorted.map(galleryCard));
             const galleryContent = state.galleryLoading && galleryDataObj === null
                 ? h("div", { style: S.loadingState }, h("span", { className: "om-spin", style: S.spinner }), "正在读取图库…")
                 : gallerySorted.length === 0 && galleryChildFolders.length === 0
                     ? galleryEmpty
-                    : state.galleryMode === "list"
-                        ? h("div", { style: S.kbExplorerList, "data-gallery-list": "true", "data-gallery-view": "details" },
-                            galleryExplorerHead,
-                            gallerySubfolderRows,
-                            gallerySorted.map(galleryListItem),
-                            gallerySorted.length === 0
-                                ? h("div", { style: { padding: "10px 12px", fontSize: "11.5px", color: M.caption } }, "这个文件夹还没有直属图片；进入子文件夹，或点上方「＋ 上传图片」。")
-                                : null)
-                        : h("div", { style: S.galleryGrid, "data-gallery-grid": "true" },
-                            gallerySubfolderTiles,
-                            gallerySorted.map(galleryCard));
+                    : h(React.Fragment, null, galleryBody, galleryPager);
 
             const galleryAesthetic = gallerySelectedItem && gallerySelectedItem.aesthetic ? gallerySelectedItem.aesthetic : null;
             const galleryDetail = gallerySelectedItem === null ? null : h("div", { style: S.galleryDetail, "data-gallery-detail-shown": String(state.gallerySelected || "") },
@@ -11605,6 +12971,12 @@ window.__ModuleLoader__.load({
                             "data-gallery-vectors": "true", disabled: state.galleryBusy === true,
                             onClick: galleryVectors,
                         }, "建向量索引"),
+                        h("button", {
+                            type: "button", className: "om-btn", style: S.ghostButton,
+                            "data-gallery-convert-avif": "true", disabled: state.galleryBusy === true,
+                            title: "把已入库的 AVIF 原图转成 JPEG（需要 ffmpeg）；新上传的 AVIF 已自动转",
+                            onClick: galleryConvertAvif,
+                        }, "AVIF 转 JPG"),
                         h("button", {
                             type: "button", className: "om-btn", style: S.ghostButton,
                             "data-gallery-probe": "true", disabled: state.galleryBusy === true,
@@ -11724,12 +13096,14 @@ window.__ModuleLoader__.load({
                 : "已选 · " + String(gallerySelectedItem && (gallerySelectedItem.name || galleryShortId(gallerySelectedItem.id)) || galleryShortId(state.gallerySelected));
             const galleryStatusLine = h("div", { style: S.explorerStatus, "data-gallery-status": "true" },
                 h("span", { "data-gallery-status-count": "true" },
-                    "文件夹 " + String(galleryChildFolders.length) + " · 图片 " + String(galleryAllItems.length) + " / " + String(galleryTotal)),
+                    gallerySearchLibrary
+                        ? "图库 " + String(gallerySearchLibraryTotal ?? "?") + " 张 · 候选 " + String(gallerySearchCandidates ?? "?") + " · 命中 " + String(galleryTotal)
+                        : "文件夹 " + String(galleryChildFolders.length) + " · 图片 " + String(galleryAllItems.length) + " / " + String(galleryTotal)),
                 h("span", { style: { color: M.textSecondary } }, gallerySelectedLabel),
                 galleryFolderNow !== ""
                     ? h("span", { style: { color: M.textSecondary }, "data-gallery-status-folder": galleryFolderNow }, "位置：" + galleryFolderNow)
                     : null,
-                galleryTruncated ? h("span", { style: { color: M.warn } }, "清单已截断，仅显示这一页") : null,
+                galleryTruncated ? h("span", { style: { color: M.warn } }, "本页 " + String(galleryAllItems.length) + " 张 / 共 " + String(galleryTotal) + " 张") : null,
                 galleryHasSignals
                     ? h("span", { title: gallerySkippedSignals.join("；") },
                         "融合信号：" + (galleryUsedSignals.length === 0 ? "无" : galleryUsedSignals.join("、")))
@@ -13647,6 +15021,9 @@ window.__ModuleLoader__.load({
             // 记忆面板会跟着一起消失。ctx.inject 的回调只在服务就绪时执行 ——
             // 两条路都避开了，设置页拿不到服务时退化成只读提示。
             let scope = null;
+            // 没有 configForms 与「有服务、但它不给这个命名空间」是两回事：
+            // 后者以前也报「没有服务」，把宿主的真实拒绝原因藏掉了。
+            let scopeMessage = "当前部署没有 configForms 服务，设置页无法读写。";
             if (typeof ctx.inject === "function") {
                 try {
                     ctx.inject(["configForms"], (sctx) => {
@@ -13654,6 +15031,7 @@ window.__ModuleLoader__.load({
                             scope = formToScope(sctx.configForms.get(NAMESPACE));
                         } catch (error) {
                             scope = null;
+                            scopeMessage = "设置服务没给出 " + NAMESPACE + " 的设置项：" + String(error && error.message ? error.message : error);
                         }
                     });
                 } catch (error) {
@@ -13806,6 +15184,7 @@ window.__ModuleLoader__.load({
                     },
                     (view) => h(MergedSettingsSection, {
                         scope: scope,
+                        unavailableMessage: scopeMessage,
                         initialTab: view && typeof view.initialTab === "string" ? view.initialTab : undefined,
                     }),
                 ),

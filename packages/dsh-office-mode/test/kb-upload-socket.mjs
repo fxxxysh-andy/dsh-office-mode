@@ -1,10 +1,10 @@
 /**
  * 知识库上传 413 的真实 loopback socket 测试（**不进 CI**：CI 套件禁真实网络/服务器）。
  *
- * 背景（第九十八轮）：只含 pad 字段、略超 12 MiB 的 JSON POST 到 /office-memory/kb-upload
+ * 背景（第九十八轮）：只含 pad 字段、略超 KB_UPLOAD_BODY_LIMIT 的 JSON POST 到 /office-memory/kb-upload
  * 以前会让服务端在读到超限时直接 destroy，浏览器只拿到 UND_ERR_SOCKET / fetch failed。
  * 现在 KB 复用 OCR 已经验证过的「结构化 413 + 有界关闭」：
- *   1. 略超 12 MiB（12 MiB + 64 KiB）分块上传：413 在请求体结束前就刷出、JSON 可解析，
+ *   1. 略超上限（上限 + 64 KiB）分块上传：413 在请求体结束前就刷出、JSON 可解析，
  *      不带 Connection: close；请求体写完后服务端优雅关闭，客户端没有 ECONNRESET。
  *   2. 客户端收到 413 后停住不写完：服务端在 ~1.5s 安全截止后关闭，413 仍可读。
  *
@@ -20,10 +20,12 @@ import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { registerMemoryView, KB_UPLOAD_PATH, noteWorkspace, resetWorkspaces } from '../src/view.js';
+import { registerMemoryView, KB_UPLOAD_PATH, KB_UPLOAD_BODY_LIMIT, noteWorkspace, resetWorkspaces } from '../src/view.js';
 
 const MiB = 1024 * 1024;
-const KB_LIMIT = 12 * MiB;
+// 别在这里写死：第一百一十轮把传输层上限提到与 OCR 内容通道一致（24 MB 原文 → base64 约 33 MB），
+// 写死 12 MiB 的旧值会让「略超上限」变成「根本没超」——服务端正常解析完，回 400 缺 name。
+const KB_LIMIT = KB_UPLOAD_BODY_LIMIT;
 const results = [];
 async function check(name, fn) {
     try { await fn(); results.push({ name, ok: true }); }
@@ -160,14 +162,14 @@ async function waitClosed(timeoutMs = 3000) {
     return sockets.size === 0;
 }
 
-await check('略超 12 MiB 的 KB JSON：413 先刷出（在请求体结束前），写完请求体后优雅关闭、无 ECONNRESET', async () => {
+await check('略超上限的 KB JSON：413 先刷出（在请求体结束前），写完请求体后优雅关闭、无 ECONNRESET', async () => {
     const padBytes = KB_LIMIT - 16 + 64 * 1024; // 总长约 12 MiB + 64 KiB
     const result = await sendStreaming({ padBytes });
     assert.equal(result.status, 413, result.errorCode || '没有拿到 413');
     const payload = JSON.parse(result.body);
     assert.equal(payload.ok, false);
     assert.equal(payload.code, 'body_too_large');
-    assert.match(payload.error, /12582912/);
+    assert.ok(payload.error.includes(String(KB_LIMIT)), '报错要带真实上限：' + payload.error);
     assert.match(payload.error, /这次请求没有被解析/);
     assert.equal(payload.retryable, false);
     assert.ok(result.body.length < 1024, '413 响应体要小（不回显请求）');

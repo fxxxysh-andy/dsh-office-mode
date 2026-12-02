@@ -31,7 +31,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ANN_DEFAULTS, createAnnIndex, loadAnn, saveAnn } from './kb-ann.js';
-import { kbTokens, kbTierOf, normalizeKbFolder } from './kb.js';
+import { kbTokens, kbTierOf, kbPhraseOf, normalizeKbFolder } from './kb.js';
 
 /** 索引库文件名（与 manifest.jsonl、chunks/ 同一个目录）。 */
 export const KB_DB_FILE = 'kb.sqlite';
@@ -42,6 +42,8 @@ export const KB_DB_VERSION = 1;
 const MAX_TERMS = 64;
 /** 一次向量检索最多扫多少块（精确余弦的语料上界，超出的部分不参与打分）。 */
 const MAX_VECTOR_SCAN = 50_000;
+/** 精确余弦分页读取的批大小：每批只读 id + 向量，峰值内存与批大小相关而不是与库大小相关。 */
+const VECTOR_SCAN_BATCH = 2_048;
 /**
  * ANN 索引最多覆盖多少个块：超过就退回精确余弦。
  *
@@ -52,6 +54,12 @@ const MAX_VECTOR_SCAN = 50_000;
 export const ANN_MAX_BUILD = 20_000;
 /** ANN 候选池相对返回条数的倍数：宽一点，过滤与精确重算之后才还有货。 */
 const ANN_CANDIDATE_FACTOR = 6;
+/**
+ * 增量补节点的建图 beam。默认 efConstruction=200 是「一次性建整图」的档位；
+ * 补嵌入是一批批进行的，每次只加几十上百个节点，按 200 的 beam 逐个插要 2 ms/条，
+ * 一次检索就多出几百毫秒。增量节点最终都会被精确重算，beam 收窄的召回损失很小。
+ */
+const ANN_CATCHUP_EF = 64;
 /** 一条 `IN (...)` 最多带多少个绑定参数（老版本 SQLite 的变量上限是 999）。 */
 const IN_BATCH = 400;
 /** 一次检索最多返回多少条。 */
@@ -109,6 +117,8 @@ CREATE TABLE IF NOT EXISTS embeddings (
     vector BLOB NOT NULL,
     updated_at TEXT NOT NULL
 );
+-- annSourceOf 每次建图/检索前按 (model, dim) 分组统计；没有这个索引时是全表扫。
+CREATE INDEX IF NOT EXISTS embeddings_model_dim ON embeddings(model, dim);
 CREATE TABLE IF NOT EXISTS chunk_links (
     id TEXT PRIMARY KEY,
     source_id TEXT NOT NULL,
@@ -142,6 +152,15 @@ function asText(value) {
 
 function nowIso() {
     return new Date().toISOString();
+}
+
+/** 向量表指纹：ISO 时间到毫秒，同一毫秒内连写两次会撞（缓存键就当没变过）。
+ *  加一个进程内递增序号，保证每次写入都产生新指纹 —— 它只用于失效判断，不参与
+ *  任何时间比较。 */
+let embeddingStampSeq = 0;
+function embeddingStamp() {
+    embeddingStampSeq = (embeddingStampSeq + 1) % 1000000;
+    return nowIso() + '-' + embeddingStampSeq;
 }
 
 function toInt(value, fallback) {
@@ -207,7 +226,10 @@ function metaGet(db, key) {
 }
 
 function metaSet(db, key, value) {
-    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
+    const next = String(value);
+    // 每次 open 都会重写这几个 meta；值没变就不写（WAL 下每次写都是独立事务）。
+    if (metaGet(db, key) === next) return;
+    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, next);
 }
 
 function countOf(db, sql) {
@@ -248,10 +270,19 @@ function initSchema(db) {
     const previous = metaGet(db, 'fts');
     const dirty = metaGet(db, 'fts_dirty') === '1';
     if (fts) {
-        const sameSize = countOf(db, 'SELECT count(*) AS n FROM chunks_fts') === countOf(db, 'SELECT count(*) AS n FROM chunks');
+        // 行数对账只在「上次降级写过 / 标脏 / 这个库还没核对过」时做：
+        // count(*) FROM chunks_fts 要扫整个 FTS 索引，1 万块实测 119 ms，
+        // 而每次 open 都跑一遍意味着每个 kb 动作都白付这 119 ms。写 FTS 与写
+        // chunks 在同一个事务里，正常崩溃回滚后两边仍然一致；dirty 标记负责
+        // 抓「降级期写过」的情况。
+        const needsCheck = previous === '0' || dirty || metaGet(db, 'fts_verified') !== '1';
+        const sameSize = needsCheck
+            ? countOf(db, 'SELECT count(*) AS n FROM chunks_fts') === countOf(db, 'SELECT count(*) AS n FROM chunks')
+            : true;
         if (previous === '0' || dirty || !sameSize) rebuildFts(db);
         metaSet(db, 'fts', '1');
         metaSet(db, 'fts_dirty', '0');
+        metaSet(db, 'fts_verified', '1');
     } else if (previous === '1' || tableExists(db, 'chunks_fts')) {
         // 降级运行时 FTS 表还留着，但这一轮写不进去：标脏，等能写的那天整表重建。
         metaSet(db, 'fts_dirty', '1');
@@ -331,7 +362,8 @@ function makeHandle(ctx) {
         close: () => closeHandle(ctx),
         syncDocuments: (rows, options) => syncDocuments(ctx, rows, options),
         searchLexical: (params) => searchLexical(ctx, params),
-        upsertEmbeddings: (items) => upsertEmbeddings(ctx, items),
+        // 两种形状都收：{ items: [...] } 是老调用方写错的形状，收下比静默丢更安全。
+        upsertEmbeddings: (items) => upsertEmbeddings(ctx, Array.isArray(items) ? items : (Array.isArray(items?.items) ? items.items : [])),
         embeddingFor: (chunkId) => embeddingFor(ctx, chunkId),
         searchVector: (params) => searchVector(ctx, params),
         annStatus: () => annStatusOf(ctx),
@@ -347,6 +379,9 @@ function makeHandle(ctx) {
         chunksByIds: (params) => chunksByIds(ctx, params),
         stats: () => stats(ctx),
         allChunkIds: (params) => allChunkIds(ctx, params),
+        missingChunkIds: (params) => missingChunkIds(ctx, params),
+        countMissingChunks: (params) => countMissingChunks(ctx, params),
+        embeddedChunkIds: (params) => embeddedChunkIds(ctx, params),
     };
 }
 
@@ -436,6 +471,8 @@ function deleteChunkRows(ctx, ids) {
         ctx.db.prepare(`DELETE FROM chunk_links WHERE source_id IN (${marks})`).run(...batch);
         ctx.db.prepare(`DELETE FROM chunk_links WHERE target_id IN (${marks})`).run(...batch);
     }
+    // 向量被删也算「向量表变了」：ANN 图与缓存要据此失效重载。
+    try { metaSet(ctx.db, 'embedding_updated_at', embeddingStamp()); } catch { /* 只读句柄不该走到这里 */ }
 }
 
 /** 同一份内容的兄弟文档（块 id 是内容寻址的，两份同内容文档共用一个 id 空间）。 */
@@ -648,26 +685,63 @@ function hitOf(row) {
     };
 }
 
-/** FTS5 查询串：每个 token 加双引号再 OR（引号内的特殊字符原样，不受查询语法影响）。 */
-function ftsQueryOf(terms) {
-    return terms.map((term) => `"${term.replace(/"/g, '""')}"`).join(' OR ');
+/**
+ * FTS5 查询串：整串短语作为第一臂，再 OR 每个 token。
+ *
+ * 只按 token OR 时，「练习 2.2.1」这类查询会被拆成「练习 OR 2.2.1」：2.2.1 在
+ * 大量块头里重复（IDF 被稀释），练习是高频词，BM25 于是把正文里出现多次
+ * 「练习 1.4.1」的块排到真正的 2.2.1 前面。短语臂让相邻 token 的精确命中
+ * 单独计分（第一百二十三轮，session13 复现）。短语只由调用方在查询里带数字/
+ * 编号标点时给出，普通中文查询仍走 token OR。
+ */
+function ftsQueryOf(terms, phrase = '') {
+    const arms = [];
+    if (phrase !== '') arms.push(`"${phrase.replace(/"/g, '""')}"`);
+    for (const term of terms) arms.push(`"${term.replace(/"/g, '""')}"`);
+    return arms.join(' OR ');
 }
 
-function searchFts(ctx, terms, limit, filters) {
+/**
+ * FTS5 检索（第一百一十二轮改成两段式）。
+ *
+ * 原来的做法是 `MATCH ... JOIN chunks/docs ORDER BY bm25() LIMIT n`：中文二元组查询
+ * 的命中面接近全库，JOIN 之后顶-k 完全无法下推 —— 1 万块实测 349 ms（page cache
+ * 冷时 894 ms），其中绝大部分是把 11 MB 正文搬出来再排序。
+ *
+ * 现在第一段只让 FTS 返回 `chunk_id + bm25`，第二段用 `IN` 取回被选中的那几行正文。
+ * filters 是文档级条件，只能第二段过滤，所以返回不足 limit 时把第一段的 LIMIT 放大
+ * 重来（最多 2000），避免「筛完只剩两条」。
+ */
+const FTS_PREFETCH_CAP = 2_000;
+
+function searchFts(ctx, terms, limit, filters, phrase = '') {
+    const match = ftsQueryOf(terms, phrase);
+    const idsStmt = ctx.db.prepare(
+        "SELECT chunk_id AS chunkId, bm25(chunks_fts) AS rank FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank ASC, chunk_id ASC LIMIT ?",
+    );
     const { where, params } = docFilters(filters);
-    const sql = `
-        SELECT c.id AS chunkId, c.doc_id AS docId, c.n AS n, c.text AS text, c.head AS head,
-               d.folder AS folder, d.path AS path, d.title AS title, d.origin AS origin, d.tier AS tier,
-               c."start" AS start, c."end" AS end,
-               bm25(chunks_fts) AS rank
-          FROM chunks_fts
-          JOIN chunks c ON c.id = chunks_fts.chunk_id
-          JOIN docs d ON d.id = c.doc_id
-         WHERE chunks_fts MATCH ?${where.map((item) => ` AND ${item}`).join('')}
-         ORDER BY rank ASC, c.id ASC
-         LIMIT ?
-    `;
-    return ctx.db.prepare(sql).all(ftsQueryOf(terms), ...params, limit).map((row) => hitOf({ ...row, score: -Number(row.rank ?? 0) }));
+    let want = limit;
+    for (;;) {
+        const ids = idsStmt.all(match, want);
+        if (ids.length === 0) return [];
+        const rankOf = new Map(ids.map((row) => [String(row.chunkId), Number(row.rank ?? 0)]));
+        const marks = placeholders(ids.length);
+        const sql = "SELECT c.id AS chunkId, c.doc_id AS docId, c.n AS n, c.text AS text, c.head AS head, "
+            + "d.folder AS folder, d.path AS path, d.title AS title, d.origin AS origin, d.tier AS tier, "
+            + "c.\"start\" AS start, c.\"end\" AS end "
+            + "FROM chunks c JOIN docs d ON d.id = c.doc_id WHERE c.id IN (" + marks + ")"
+            + (where.length === 0 ? "" : " AND " + where.join(" AND "));
+        const rows = ctx.db.prepare(sql).all(...ids.map((row) => String(row.chunkId)), ...params);
+        const byId = new Map(rows.map((row) => [String(row.chunkId), row]));
+        const ordered = [];
+        for (const row of ids) {
+            const at = byId.get(String(row.chunkId));
+            if (at !== undefined) ordered.push(hitOf({ ...at, score: -rankOf.get(String(row.chunkId)) }));
+        }
+        const exhausted = ids.length < want || want >= FTS_PREFETCH_CAP;
+        if (ordered.length >= limit || exhausted) return ordered.slice(0, limit);
+        want = Math.min(FTS_PREFETCH_CAP, want * 4);
+    }
 }
 
 function searchLike(ctx, terms, limit, filters) {
@@ -700,9 +774,10 @@ function searchLexical(ctx, { query, limit = 20, filters = {} } = {}) {
     const terms = [...new Set(kbTokens(query))].slice(0, MAX_TERMS);
     if (terms.length === 0) return [];
     const cap = clampInt(limit, 20, 1, MAX_LIMIT);
+    const phrase = kbPhraseOf(query);
     if (ctx.fts) {
         try {
-            return searchFts(ctx, terms, cap, filters);
+            return searchFts(ctx, terms, cap, filters, phrase);
         } catch {
             // FTS5 运行时不可用（比如库是在有 FTS5 的 Node 上建的）：这一次退 LIKE，
             // 不改 handle.fts —— 调用方看到的能力位不该被一次查询失败改写。
@@ -762,6 +837,7 @@ function upsertEmbeddings(ctx, items) {
     const list = Array.isArray(items) ? items : [];
     if (list.length === 0) return { stored: 0 };
     const stamp = nowIso();
+    const fingerprint = embeddingStamp();
     const stmt = ctx.db.prepare(`
         INSERT INTO embeddings (chunk_id, model, dim, vector, updated_at) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(chunk_id) DO UPDATE SET
@@ -783,6 +859,9 @@ function upsertEmbeddings(ctx, items) {
         try { ctx.db.exec('ROLLBACK'); } catch { /* 见上 */ }
         throw error;
     }
+    // 向量表变了：用 meta 里的时间戳当「指纹」，annSourceOf 就不必每次做
+    // max(updated_at) 的分组回表（1 万行实测 24 ms → 一次单行读）。
+    try { metaSet(ctx.db, 'embedding_updated_at', fingerprint); } catch { /* 见上 */ }
     // 图索引跟着库走：事务提交后再改图，回滚时图不会先跑一步（图坏了也只是缓存）。
     annUpsertRows(ctx, list);
     return { stored };
@@ -797,6 +876,32 @@ function embeddingFor(ctx, chunkId) {
     const vector = fromBlob(row.vector, 0);
     if (vector === null || vector.length === 0) return null;
     return { model: String(row.model ?? ''), dim: vector.length, vector };
+}
+
+// ── ANN 图缓存（第一百一十二轮） ────────────────────────────────────────────
+//
+// 每个 kb 动作都会开关一次句柄，ctx.ann 缓存只能活在一次调用里；向量检索于是每次都
+// 从磁盘 loadAnn（1 万×256 实测 208 ms）。图是 embeddings 表的派生缓存，键里带上
+// count 与 updatedAt 之后，写入/删除会改变键，进程内复用同一张图不会给出过期结果。
+const ANN_CACHE = new Map();
+const ANN_CACHE_MAX = 2;
+
+function annCacheKeyOf(file, source) {
+    return file + '\u0000' + annKeyOf(source) + '\u0000' + source.count + '\u0000' + source.updatedAt;
+}
+
+function annCacheGet(cacheKey) {
+    const hit = ANN_CACHE.get(cacheKey);
+    if (hit === undefined) return null;
+    ANN_CACHE.delete(cacheKey);
+    ANN_CACHE.set(cacheKey, hit);
+    return hit;
+}
+
+function annCacheSet(cacheKey, index) {
+    if (ANN_CACHE.has(cacheKey)) ANN_CACHE.delete(cacheKey);
+    ANN_CACHE.set(cacheKey, index);
+    while (ANN_CACHE.size > ANN_CACHE_MAX) ANN_CACHE.delete(ANN_CACHE.keys().next().value);
 }
 
 // ── ANN 索引（第一百零三轮） ─────────────────────────────────────────────────
@@ -824,8 +929,10 @@ function annOptions(raw) {
  * 不同模型/维度的余弦不可比，硬塞进一张图只会给出错的结果，不如整表精确扫描。
  */
 function annSourceOf(ctx) {
+    // 不带 max(updated_at)：它对每个分组都要回表，1 万行实测 24 ms；时间戳改由
+    // upsertEmbeddings / 删除在同一事务里写进 meta，读一行就够。
     const rows = ctx.db.prepare(
-        'SELECT model, dim, count(*) AS n, max(updated_at) AS updated FROM embeddings GROUP BY model, dim ORDER BY n DESC',
+        'SELECT model, dim, count(*) AS n FROM embeddings GROUP BY model, dim ORDER BY n DESC',
     ).all();
     if (rows.length === 0) return null;
     if (rows.length > 1) {
@@ -836,12 +943,39 @@ function annSourceOf(ctx) {
         model: String(row.model ?? ''),
         dim: Number(row.dim) || 0,
         count: Number(row.n) || 0,
-        updatedAt: String(row.updated ?? ''),
+        updatedAt: metaGet(ctx.db, 'embedding_updated_at') ?? '',
     };
 }
 
 function annKeyOf(source) {
     return `${source.model}\u0000${source.dim}`;
+}
+
+// 让陈旧图跟上库：只补缺的、删多的，不重建。
+//
+// 磁盘上的图只要模型与维度对得上就是合法起点 —— 计数变化只说明后来多了一批向量，
+// 全量重建（2400 节点实测 1.5 s）远贵于逐条 add（约 0.6 ms/条）。补嵌入是按批进行的，
+// 所以「每次检索都多出 200 条」是常态：以前每次都会因此整图重建，检索越搜越慢。
+function annSyncWithDb(ctx, index, source) {
+    const rows = ctx.db.prepare(
+        'SELECT chunk_id AS id, vector AS vector FROM embeddings WHERE model = ? AND dim = ?',
+    ).all(source.model, source.dim);
+    const live = new Set(index.liveIds());
+    const present = new Set();
+    let changed = false;
+    for (const row of rows) {
+        const id = String(row.id);
+        present.add(id);
+        if (live.has(id)) continue;
+        const vector = fromBlob(row.vector, source.dim);
+        if (vector === null) continue;
+        if (index.add(id, vector, { ef: ANN_CATCHUP_EF })) changed = true;
+    }
+    for (const id of live) {
+        if (present.has(id)) continue;
+        if (index.remove(id)) changed = true;
+    }
+    return changed;
 }
 
 /** 落盘（只写不抛）：索引写不进去不影响检索，下次重建就是。 */
@@ -888,9 +1022,10 @@ function ensureAnn(ctx, options = {}) {
         return null;
     }
     const dir = dirname(ctx.path);
-    const loaded = loadAnn({ dir, model: source.model, dim: source.dim, count: source.count, updatedAt: source.updatedAt });
-    if (loaded !== null) {
-        ctx.ann = loaded.index;
+    const cacheKey = annCacheKeyOf(ctx.path, source);
+    const cached = annCacheGet(cacheKey);
+    if (cached !== null) {
+        ctx.ann = cached;
         ctx.annKey = key;
         ctx.annMeta = { model: source.model, dim: source.dim };
         ctx.annDirty = false;
@@ -900,6 +1035,41 @@ function ensureAnn(ctx, options = {}) {
             ctx.ann.compact();
             ctx.annDirty = true;
         }
+        return ctx.ann;
+    }
+    const loaded = loadAnn({ dir, model: source.model, dim: source.dim, count: source.count, updatedAt: source.updatedAt });
+    if (loaded !== null) {
+        ctx.ann = loaded.index;
+        ctx.annKey = key;
+        ctx.annMeta = { model: source.model, dim: source.dim };
+        ctx.annDirty = false;
+        ctx.annSkipped = '';
+        annCacheSet(cacheKey, ctx.ann);
+        // 墓碑是删除留下的：攒多了就整图重建，检索不会被越来越多的死节点拖慢。
+        if (ctx.ann.tombstones > Math.max(64, ctx.ann.size * 0.3)) {
+            ctx.ann.compact();
+            ctx.annDirty = true;
+        }
+        return ctx.ann;
+    }
+    // 陈旧但结构完好的图：先装上再逐条追平。以前计数一变就整图重建，而补嵌入是
+    // 按批推进的 —— 于是「每检索一次就重建一次」，图越大越慢（实测 4 s/次）。
+    const stale = loadAnn({ dir, model: source.model, dim: source.dim });
+    if (stale !== null && stale.index.dim === source.dim) {
+        ctx.ann = stale.index;
+        ctx.annMeta = { model: source.model, dim: source.dim };
+        ctx.annSkipped = '';
+        const changed = annSyncWithDb(ctx, ctx.ann, source);
+        // 追平之后的真实计数/时间戳才是这张图的键。
+        const fresh = annSourceOf(ctx) ?? source;
+        ctx.annKey = annKeyOf(fresh);
+        ctx.annDirty = changed;
+        annCacheSet(annCacheKeyOf(ctx.path, fresh), ctx.ann);
+        if (ctx.ann.tombstones > Math.max(64, ctx.ann.size * 0.3)) {
+            ctx.ann.compact();
+            ctx.annDirty = true;
+        }
+        if (changed) persistAnn(ctx, fresh);
         return ctx.ann;
     }
     const index = createAnnIndex({ dim: source.dim, m: opts.m, efConstruction: opts.efConstruction, efSearch: opts.efSearch });
@@ -916,6 +1086,7 @@ function ensureAnn(ctx, options = {}) {
     ctx.annMeta = { model: source.model, dim: source.dim };
     ctx.annDirty = false;
     ctx.annSkipped = '';
+    annCacheSet(cacheKey, index);
     persistAnn(ctx, source);
     return ctx.ann;
 }
@@ -934,7 +1105,7 @@ function annUpsertRows(ctx, items) {
             ctx.annDirty = false;
             return;
         }
-        if (ctx.ann.add(asText(item?.chunkId), vector)) changed = true;
+        if (ctx.ann.add(asText(item?.chunkId), vector, { ef: ANN_CATCHUP_EF })) changed = true;
     }
     if (changed) ctx.annDirty = true;
 }
@@ -1087,28 +1258,74 @@ function searchVectorExact(ctx, { vector, limit = 20, filters = {} } = {}) {
     if (!(queryNorm > 0)) return [];
     const cap = clampInt(limit, 20, 1, MAX_LIMIT);
     const { where, params } = docFilters(filters);
-    const sql = `
-        SELECT e.chunk_id AS chunkId, e.vector AS vector, c.doc_id AS docId, c.n AS n,
-               c.text AS text, c.head AS head, d.folder AS folder, d.path AS path,
-               d.title AS title, d.origin AS origin, d.tier AS tier,
-               c."start" AS start, c."end" AS end
+    // 分两段：先按 chunk_id 键集分页只读「id + 向量」算分，保留有界 top-k；
+    // 正文/路径这些大列最后只按 top-k 取一次。原来的写法把至多 5 万行的正文
+    // 全读进内存再整表排序，块一多就是几百 MB 的瞬时峰值。
+    const scoreStmt = ctx.db.prepare(`
+        SELECT e.chunk_id AS chunkId, e.vector AS vector
           FROM embeddings e
           JOIN chunks c ON c.id = e.chunk_id
           JOIN docs d ON d.id = c.doc_id
-         ${where.length === 0 ? '' : `WHERE ${where.join(' AND ')}`}
+         WHERE ${[...where, 'e.chunk_id > ?'].join(' AND ')}
          ORDER BY e.chunk_id ASC
          LIMIT ?
-    `;
-    const rows = ctx.db.prepare(sql).all(...params, MAX_VECTOR_SCAN);
-    const hits = [];
-    for (const row of rows) {
-        const stored = fromBlob(row.vector, 0);
-        if (stored === null) continue;
-        const score = cosineOf(query, stored, queryNorm, normOf(stored));
-        hits.push(hitOf({ ...row, score }));
+    `);
+    const best = [];
+    let cursor = '';
+    let scanned = 0;
+    while (scanned < MAX_VECTOR_SCAN) {
+        const take = Math.min(VECTOR_SCAN_BATCH, MAX_VECTOR_SCAN - scanned);
+        const rows = scoreStmt.all(...params, cursor, take);
+        if (rows.length === 0) break;
+        scanned += rows.length;
+        for (const row of rows) {
+            const stored = fromBlob(row.vector, 0);
+            // 维度不同的向量不可比（cosineOf 按 min 长度截断会静默算出一个数）。
+            if (stored === null || stored.length !== query.length) continue;
+            insertTopHit(best, {
+                chunkId: String(row.chunkId),
+                score: cosineOf(query, stored, queryNorm, normOf(stored)),
+            }, cap);
+        }
+        cursor = String(rows[rows.length - 1].chunkId);
+        if (rows.length < take) break;
     }
-    hits.sort((left, right) => (right.score - left.score) || left.chunkId.localeCompare(right.chunkId));
-    return hits.slice(0, cap);
+    if (best.length === 0) return [];
+    const meta = new Map();
+    for (const batch of batches(best.map((hit) => hit.chunkId), IN_BATCH)) {
+        const rows = ctx.db.prepare(`
+            SELECT c.id AS chunkId, c.doc_id AS docId, c.n AS n, c.text AS text, c.head AS head,
+                   d.folder AS folder, d.path AS path, d.title AS title, d.origin AS origin, d.tier AS tier,
+                   c."start" AS start, c."end" AS end
+              FROM chunks c
+              JOIN docs d ON d.id = c.doc_id
+             WHERE c.id IN (${placeholders(batch.length)})
+        `).all(...batch);
+        for (const row of rows) meta.set(String(row.chunkId), row);
+    }
+    const hits = [];
+    for (const hit of best) {
+        const row = meta.get(hit.chunkId);
+        if (row === undefined) continue;
+        hits.push(hitOf({ ...row, score: hit.score }));
+    }
+    return hits;
+}
+
+/** 有界 top-k：按「分数降序、chunkId 升序」二分插入，只保留 cap 条。 */
+function insertTopHit(best, hit, cap) {
+    let lo = 0;
+    let hi = best.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        const at = best[mid];
+        const better = at.score > hit.score || (at.score === hit.score && at.chunkId < hit.chunkId);
+        if (better) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo >= cap) return;
+    best.splice(lo, 0, hit);
+    if (best.length > cap) best.pop();
 }
 
 // ── 关系（块 ↔ 块） ─────────────────────────────────────────────────────────
@@ -1416,4 +1633,59 @@ function allChunkIds(ctx, { filters = {} } = {}) {
         ORDER BY c.id ASC
     `;
     return ctx.db.prepare(sql).all(...params).map((row) => String(row.id));
+}
+
+/**
+ * 只取**还没有 embedding** 的块 id（第一百一十二轮）。
+ *
+ * 检索补嵌入原来要先 allChunkIds 拿全量、再逐块 embeddingFor 点查；几千块就是几千次
+ * SQL。LEFT JOIN 一次拿到「缺的」并让 LIMIT 在 SQL 里生效，代价只和缺口大小相关。
+ */
+function missingChunkIds(ctx, { filters = {}, limit = 1000 } = {}) {
+    assertOpen(ctx);
+    const cap = clampInt(limit, 1000, 0, MAX_LIMIT);
+    if (cap === 0) return [];
+    const { where, params } = docFilters(filters);
+    const sql = `
+        SELECT c.id AS id FROM chunks c JOIN docs d ON d.id = c.doc_id
+        LEFT JOIN embeddings e ON e.chunk_id = c.id
+        WHERE ${[...where, 'e.chunk_id IS NULL'].join(' AND ')}
+        ORDER BY c.id ASC
+        LIMIT ?
+    `;
+    return ctx.db.prepare(sql).all(...params, cap).map((row) => String(row.id));
+}
+
+/**
+ * 给定块 id 里**哪些已经有向量**（第一百一十三轮：块清单上的「已 embedding」标记）。
+ *
+ * 与 missingChunkIds 是同一个 LEFT JOIN 的正面：面板要的是「这一块有没有向量」，
+ * 一次 IN 查询批量回答，避免每块一次 embeddingFor 点查。SQLite 的变量上限是 999，
+ * 所以按 500 一批发。返回的只是**命中**的 id，调用方用 Set 对齐顺序。
+ */
+function embeddedChunkIds(ctx, { ids = [] } = {}) {
+    assertOpen(ctx);
+    const list = [...new Set((Array.isArray(ids) ? ids : []).map((item) => asText(item)).filter((item) => item !== ''))];
+    if (list.length === 0) return [];
+    const found = [];
+    const BATCH = 500;
+    for (let at = 0; at < list.length; at += BATCH) {
+        const batch = list.slice(at, at + BATCH);
+        const marks = batch.map(() => '?').join(', ');
+        const rows = ctx.db.prepare(`SELECT chunk_id AS id FROM embeddings WHERE chunk_id IN (${marks})`).all(...batch);
+        for (const row of rows) found.push(String(row.id));
+    }
+    return found;
+}
+
+/** 缺多少块向量（给 pending 报数），一条 count 查询，不搬 id。 */
+function countMissingChunks(ctx, { filters = {} } = {}) {
+    assertOpen(ctx);
+    const { where, params } = docFilters(filters);
+    const sql = `
+        SELECT count(*) AS n FROM chunks c JOIN docs d ON d.id = c.doc_id
+        LEFT JOIN embeddings e ON e.chunk_id = c.id
+        WHERE ${[...where, 'e.chunk_id IS NULL'].join(' AND ')}
+    `;
+    return Number(ctx.db.prepare(sql).get(...params)?.n ?? 0);
 }

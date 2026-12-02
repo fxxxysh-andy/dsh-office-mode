@@ -107,6 +107,57 @@ function headerOnlyPng(width, height) {
     ]);
 }
 
+// ── AVIF / HEIC 最小样本（纯字节构造，不依赖外部文件或网络） ──────────────
+function boxOf(type, payload) {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(8 + payload.length, 0);
+    head.write(type, 4, 'ascii');
+    return Buffer.concat([head, payload]);
+}
+
+function fullBoxOf(type, payload) {
+    return boxOf(type, Buffer.concat([Buffer.alloc(4), payload]));
+}
+
+function ispeBoxOf(width, height) {
+    const size = Buffer.alloc(8);
+    size.writeUInt32BE(width, 0);
+    size.writeUInt32BE(height, 4);
+    return fullBoxOf('ispe', size);
+}
+
+/** ISO BMFF：ftyp（major + compatible brands）+ meta > iprp > ipco > ispe。 */
+function isoBmffOf(major, width, height, brands) {
+    const ftyp = boxOf('ftyp', Buffer.concat([
+        Buffer.from(major, 'ascii'),
+        Buffer.alloc(4),
+        Buffer.concat(brands.map((brand) => Buffer.from(brand, 'ascii'))),
+    ]));
+    const meta = fullBoxOf('meta', boxOf('iprp', boxOf('ipco', ispeBoxOf(width, height))));
+    return Buffer.concat([ftyp, meta]);
+}
+
+function avifOf(width, height) {
+    return isoBmffOf('avif', width, height, ['avif', 'mif1', 'miaf']);
+}
+
+/** 最小可嗅探 JPEG：带一个 SOF0，宽高可控（不要求能解码，只给 sniffImageBytes 读）。 */
+function jpegOf(width, height) {
+    const head = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0, 0, 0, 0, 0x01, 0x01, 0x11, 0x00]);
+    head[7] = (height >> 8) & 0xff;
+    head[8] = height & 0xff;
+    head[9] = (width >> 8) & 0xff;
+    head[10] = width & 0xff;
+    return Buffer.concat([head, Buffer.from([0xff, 0xd9])]);
+}
+
+function fakeJpegConverter() {
+    return async function convert({ targetPath }) {
+        await writeFile(targetPath, jpegOf(3, 2));
+        return { ok: true };
+    };
+}
+
 function fakeThumbnailer() {
     return async function thumbnail({ targetPath }) {
         await writeFile(targetPath, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
@@ -176,6 +227,151 @@ await check('addBytes：拒绝空文件、非位图、超限与超大像素', as
         0x00, 0x00, 0x4e, 0x20, 0x00, 0x00, 0x4e, 0x20, 8, 2, 0, 0, 0,
     ]);
     assert.equal((await gallery.addBytes(huge)).code, 'too-many-pixels');
+});
+
+await check('addBytes：AVIF 入库，按 avif 后缀存原图；Pillow 读不了时不冒充缩略图', async () => {
+    const avifRoot = join(root, 'gallery-avif');
+    const noThumb = makeGallery({
+        root: avifRoot,
+        thumbnailer: async () => ({ ok: false, reason: 'Pillow 缩略图失败：cannot identify image file' }),
+        jpegConverter: null,
+    });
+    const bytes = avifOf(640, 480);
+    const added = await noThumb.addBytes(bytes, { name: '640x480.avif' });
+    assert.equal(added.ok, true, JSON.stringify(added));
+    assert.equal(added.added, true);
+    assert.equal(added.item.mediaType, 'image/avif');
+    assert.equal(added.item.width, 640);
+    assert.equal(added.item.height, 480);
+    assert.equal(added.item.bytes, bytes.length);
+    assert.equal(added.item.thumb, null, 'Pillow 不支持 AVIF 时不能拿原图冒充缩略图');
+    assert.equal(added.thumb.ok, false, '缩略图失败要如实回执原因');
+    assert.match(added.thumb.reason, /Pillow/);
+
+    const onDisk = await readFile(join(avifRoot, 'originals', hashBytes(bytes) + '.avif'));
+    assert.deepEqual(onDisk, bytes, '原图字节必须原样保存');
+    assert.equal((await noThumb.status()).thumbnail.lastError.includes('Pillow'), true);
+
+    const again = await noThumb.addBytes(bytes);
+    assert.equal(again.duplicate, true, '同内容 AVIF 仍按内容哈希去重');
+});
+
+await check('addBytes：AVIF 入库自动转 JPEG，原图按 jpeg 落盘并保留 convertedFrom（第一百二十五轮）', async () => {
+    const autoRoot = join(root, 'gallery-avif-auto');
+    const auto = makeGallery({ root: autoRoot, thumbnailer: fakeThumbnailer(), jpegConverter: fakeJpegConverter() });
+    const bytes = avifOf(640, 480);
+    const added = await auto.addBytes(bytes, { name: '自动转.jpg.avif' });
+    assert.equal(added.ok, true, JSON.stringify(added));
+    assert.equal(added.item.mediaType, 'image/jpeg');
+    assert.equal(added.item.ext, 'jpeg');
+    assert.equal(added.item.convertedFrom, 'image/avif');
+    assert.equal(added.item.width, 3, '尺寸以转换后的 JPEG 为准');
+    assert.equal(added.item.height, 2);
+    assert.equal(added.item.original, 'originals/' + hashBytes(bytes) + '.jpeg');
+    assert.equal(added.item.thumb, 'thumbs/' + hashBytes(bytes) + '.jpg');
+    const onDisk = await readFile(join(autoRoot, 'originals', hashBytes(bytes) + '.jpeg'));
+    assert.equal(onDisk[0], 0xff, '落盘的是 JPEG 字节');
+    await assert.rejects(stat(join(autoRoot, 'originals', hashBytes(bytes) + '.avif')), /ENOENT/);
+    assert.equal((await readdir(autoRoot)).some((name) => name.startsWith('.convert-')), false, '转换临时文件必须清干净');
+    // 已转过的图再传同一张 AVIF：内容哈希相同，仍去重，不重复转。
+    const again = await auto.addBytes(bytes);
+    assert.equal(again.duplicate, true);
+    assert.equal(again.item.mediaType, 'image/jpeg');
+});
+
+await check('convertAvifItems：老 AVIF 批量转 JPEG，条目 id 与手工字段不变（第一百二十五轮）', async () => {
+    const legacyRoot = join(root, 'gallery-avif-legacy');
+    const legacy = makeGallery({ root: legacyRoot, thumbnailer: fakeThumbnailer(), jpegConverter: null });
+    const first = avifOf(320, 200);
+    const second = avifOf(200, 120);
+    const a = await legacy.addBytes(first, { tags: ['老图'], name: '老图 A' });
+    const b = await legacy.addBytes(second, { tags: ['老图'], name: '老图 B' });
+    assert.equal(a.item.mediaType, 'image/avif');
+    assert.equal(b.item.mediaType, 'image/avif');
+
+    const upgrading = makeGallery({ root: legacyRoot, thumbnailer: fakeThumbnailer(), jpegConverter: fakeJpegConverter() });
+    const migrated = await upgrading.convertAvifItems();
+    assert.equal(migrated.ok, true, JSON.stringify(migrated));
+    assert.equal(migrated.scanned, 2);
+    assert.equal(migrated.converted, 2);
+    assert.equal(migrated.failed.length, 0);
+
+    const listed = await upgrading.list();
+    assert.equal(listed.total, 2);
+    for (const item of listed.items) {
+        assert.equal(item.id === a.item.id || item.id === b.item.id, true);
+        assert.equal(item.mediaType, 'image/jpeg');
+        assert.equal(item.ext, 'jpeg');
+        assert.equal(item.convertedFrom, 'image/avif');
+        assert.deepEqual(item.manualTags, ['老图']);
+        assert.equal(item.thumb, 'thumbs/' + item.id + '.jpg');
+        const onDisk = await readFile(join(legacyRoot, item.original));
+        assert.equal(onDisk[0], 0xff, '迁移后落盘的是 JPEG');
+        await assert.rejects(stat(join(legacyRoot, 'originals', item.id + '.avif')), /ENOENT/, '旧 AVIF 应被替换掉');
+    }
+    await assert.rejects(stat(join(legacyRoot, 'originals', a.item.id + '.avif')), /ENOENT/);
+    // 再迁一次：已没有 AVIF 候选项，不报错也不重复写。
+    const twice = await upgrading.convertAvifItems();
+    assert.equal(twice.ok, true);
+    assert.equal(twice.scanned, 0);
+    assert.equal(twice.converted, 0);
+
+    const noConverter = await legacy.convertAvifItems();
+    assert.equal(noConverter.ok, false);
+    assert.equal(noConverter.code, 'no-converter');
+});
+
+await check('list / search：按 limit + offset 分页，offset 越界回拉到最后一页（第一百二十五轮）', async () => {
+    const pageRoot = join(root, 'gallery-page');
+    const paged = makeGallery({ root: pageRoot });
+    for (let i = 0; i < 5; i += 1) {
+        const added = await paged.addBytes(pngOf(10 + i, 8, [i * 20, 30, 40]), { tags: ['分页'], name: '第 ' + (i + 1) + ' 张' });
+        assert.equal(added.ok, true, JSON.stringify(added));
+    }
+    const first = await paged.list({ limit: 2 });
+    assert.equal(first.total, 5);
+    assert.equal(first.items.length, 2);
+    assert.equal(first.offset, 0);
+    const second = await paged.list({ limit: 2, offset: 2 });
+    assert.equal(second.total, 5);
+    assert.equal(second.items.length, 2);
+    assert.equal(second.offset, 2);
+    const third = await paged.list({ limit: 2, offset: 4 });
+    assert.equal(third.items.length, 1, '最后一页只剩一张');
+    const pulled = await paged.list({ limit: 2, offset: 4 });
+    assert.equal(pulled.offset, 4);
+    await paged.remove(third.items[0].id);
+    const afterRemove = await paged.list({ limit: 2, offset: 4 });
+    assert.equal(afterRemove.offset, 2, '删掉末页最后一张后，offset 回拉到新的最后一页');
+    assert.equal(afterRemove.items.length, 2);
+
+    const searched = await paged.search({ query: '分页', limit: 2, offset: 2 });
+    assert.equal(searched.total, 4);
+    assert.equal(searched.offset, 2);
+    assert.equal(searched.items.length, 2);
+    const outOfRange = await paged.search({ query: '分页', limit: 2, offset: 100 });
+    assert.equal(outOfRange.offset, 2, '检索的 offset 也回拉到最后一页');
+    assert.equal(outOfRange.items.length, 2);
+});
+
+await check('addBytes：HEIC/HEIF 明确拒绝，文案说明浏览器与 Pillow 都不能显示', async () => {
+    const heic = isoBmffOf('heic', 640, 480, ['mif1', 'heic']);
+    const refused = await gallery.addBytes(heic);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, 'unsupported');
+    assert.match(refused.error, /HEIC/);
+    assert.match(refused.error, /Pillow/);
+    assert.match(refused.error, /浏览器/);
+
+    const heif = isoBmffOf('mif1', 640, 480, ['mif1', 'heif']);
+    const refusedHeif = await gallery.addBytes(heif);
+    assert.equal(refusedHeif.code, 'unsupported');
+    assert.match(refusedHeif.error, /HEIC\/HEIF/);
+
+    // 认不出的文本仍走通用文案，且清单里要有 AVIF。
+    const text = await gallery.addBytes(Buffer.from('plain text'));
+    assert.equal(text.code, 'unsupported');
+    assert.match(text.error, /PNG \/ JPEG \/ GIF \/ WebP \/ AVIF/);
 });
 
 await check('addFromPath：只接受信任根内的普通文件', async () => {
@@ -595,6 +791,15 @@ await check('search：有查询词但无命中时返回空列表，不把零分�
     assert.equal(miss.total, 0, '没有命中的查询不能把整库当结果');
     assert.deepEqual(miss.items, []);
     assert.ok(miss.reason, '空结果要说明原因，客户端才能显示「没有匹配」');
+    assert.equal(miss.reason, 'no-match');
+    assert.deepEqual(miss.library, { total: 2, candidates: 2, filteredOut: 0, queryActive: true, matched: 0 });
+    assert.match(miss.notes[0], /扫了 2 张候选/, '非空库零命中要写出扫描了多少张');
+
+    const noCandidates = await off.search({ tags: ['不存在的标签'] });
+    assert.equal(noCandidates.reason, 'no-candidates');
+    assert.equal(noCandidates.library.total, 2);
+    assert.equal(noCandidates.library.candidates, 0);
+    assert.match(noCandidates.notes[0], /当前筛选下没有候选图片/);
 
     const hit = await off.search({ query: '日落' });
     assert.equal(hit.total, 1);
@@ -607,6 +812,24 @@ await check('search：有查询词但无命中时返回空列表，不把零分�
     assert.equal(filtered.items[0].score, null, '没有查询词时不编造分数');
 });
 
+await check('search：空图库要说「图库是空的（0 张）」，不能只说没有匹配', async () => {
+    const empty = createGallery({
+        root: join(root, 'gallery-empty-search'),
+        cwd,
+        roots: [cwd],
+        thumbnailer: fakeThumbnailer(),
+        config: { textEmbedding: { mode: 'off' } },
+    });
+    const result = await empty.search({ query: '巨构' });
+    assert.equal(result.ok, true);
+    assert.equal(result.total, 0);
+    assert.equal(result.reason, 'empty-library');
+    assert.equal(result.library.total, 0);
+    assert.equal(result.library.candidates, 0);
+    assert.match(result.notes[0], /图库是空的（0 张）/);
+    assert.match(result.notes[0], /导入图片/);
+});
+
 await check('词法打分 / 标签分：纯函数可复现', async () => {
     const items = [
         { id: '1', aesthetic: { subject: '海边日落', tags: ['日落'] }, manual: { tags: [] } },
@@ -617,6 +840,13 @@ await check('词法打分 / 标签分：纯函数可复现', async () => {
     assert.equal(tagScoreOf(items[0], '日落'), 1);
     assert.equal(tagScoreOf(items[0], '日'), 0.6);
     assert.equal(tagScoreOf(items[1], '日落'), 0);
+    // 多词查询按词分别比：以前整串标签比较，图库里没有哪个标签等于整串，所有候选恒 0.6。
+    const twoTags = { id: '3', manual: { tags: ['傍晚', '城市'] }, aesthetic: null };
+    assert.equal(tagScoreOf(twoTags, '傍晚 城市'), 1, '每个词都精确命中标签时满分');
+    assert.equal(tagScoreOf(twoTags, '傍晚 城市'), 1);
+    assert.ok(Math.abs(tagScoreOf(twoTags, '傍晚 夜间') - 0.5) < 1e-9, '一半词命中：0.6×0.5 + 0.4×0.5');
+    // 查询里多带一个生词不该稀释命中词的分数：分母只算库里真有的词。
+    assert.equal(lexicalScores([{ id: 'a', aesthetic: { subject: '海边日落' }, manual: { tags: [] } }], '日落 生僻词').get('a'), 1);
 });
 
 await check('ensureVectors(text)：写文本向量缓存；未配置时明确失败而不是写占位向量', async () => {
@@ -944,6 +1174,62 @@ await check('vision：未配置 / 未确认都不联网；确认后写审美描�
     assert.match(calls[0].body.messages[0].content[1].image_url.url, /^data:image\/png;base64,/);
     const stored = await vision.get(added.item.id);
     assert.equal(stored.aesthetic.model, 'fake-vl');
+});
+
+await check('vision：AVIF 原图有 JPEG 缩略图时改发缩略图；没有缩略图则明确拒绝、零请求', async () => {
+    let calls = 0;
+    const seen = [];
+    const fetchImpl = async (url, init) => {
+        calls += 1;
+        const body = JSON.parse(String(init.body));
+        seen.push(body.messages[0].content[1].image_url.url);
+        const payload = {
+            choices: [{ message: { content: JSON.stringify({ subject: '测试图', summary: '测试图' }) } }],
+        };
+        return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify(payload),
+            json: async () => payload,
+        };
+    };
+    const config = { vision: { channel: 'openai', baseURL: 'https://vision.example.com/v1', model: 'fake-vl', apiKey: 'k' } };
+    const avifBytes = avifOf(640, 480);
+
+    const withThumb = makeGallery({
+        root: join(root, 'gallery-vision-avif-thumb'),
+        fetchImpl,
+        config,
+        thumbnailer: async ({ targetPath }) => {
+            await writeFile(targetPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+            return { ok: true };
+        },
+    });
+    const added = await withThumb.addBytes(avifBytes);
+    assert.equal(added.ok, true, JSON.stringify(added));
+    assert.ok(typeof added.item.thumb === 'string' && added.item.thumb !== '');
+    const described = await withThumb.describeImage(added.item.id, { allowUpload: true });
+    assert.equal(described.ok, true, JSON.stringify(described));
+    assert.equal(calls, 1);
+    assert.match(seen[0], /^data:image\/jpeg;base64,/, 'AVIF 原图不能直接发给视觉模型，应改用 JPEG 缩略图');
+    assert.match(described.note, /缩略图/, '回执要说明这次用的是缩略图');
+
+    const noThumb = makeGallery({
+        root: join(root, 'gallery-vision-avif-nothumb'),
+        fetchImpl,
+        config,
+        thumbnailer: null,
+    });
+    const addedNoThumb = await noThumb.addBytes(avifOf(320, 240));
+    assert.equal(addedNoThumb.ok, true);
+    assert.equal(addedNoThumb.item.thumb, null);
+    const before = calls;
+    const refused = await noThumb.describeImage(addedNoThumb.item.id, { allowUpload: true });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, 'unsupported-media');
+    assert.match(refused.error, /image\/avif/);
+    assert.match(refused.error, /缩略图/);
+    assert.equal(calls, before, '没有可用 JPEG 缩略图时不能先把 AVIF 发给模型再等它失败');
 });
 
 await check('vision：提示词禁止推断作者/版权；模型输出不是 JSON 时不写描述', async () => {

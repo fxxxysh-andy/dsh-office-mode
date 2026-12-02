@@ -380,12 +380,12 @@ await check('事务进行中又收到一次广播（宿主读设置投影也会�
     const config = {};
     apply(app.ctx, config);
 
-    // 第一次广播带 office_web_search:false；处理它的过程中（工具注册里）重入第二次广播，
-    // 而第二次的 config 又多关了 office_web_fetch —— 最终必须按**最后**那一份装。
+    // 第一次广播带 office_help:false；处理它的过程中（工具注册里）重入第二次广播，
+    // 而第二次的 config 又多关了 office_search_dispatch —— 最终必须按**最后**那一份装。
     // （这两个开关都不影响提示段落：`office_memory` 关掉会连带撤掉记忆说明段，那是另一条判据。）
-    config.tools = { office_web_search: false };
+    config.tools = { office_help: false };
     app.onceReenter(() => {
-        config.tools = { office_web_search: false, office_web_fetch: false };
+        config.tools = { office_help: false, office_search_dispatch: false };
         app.broadcast('dsh-office-mode');
     });
     app.broadcast('dsh-office-mode');
@@ -395,7 +395,7 @@ await check('事务进行中又收到一次广播（宿主读设置投影也会�
     assert.equal(app.variables.size, 2, '重入不许把变量注册搞成两份或零份');
     assert.equal(app.sections.size, 1, '重入不许把提示段落搞成两份或零份');
     assert.equal(app.tools.size, TOOL_COUNT - 2, `最终要按最后一次配置装（少两个工具），实际 ${app.tools.size}`);
-    assert.ok(!app.tools.has('office_web_search') && !app.tools.has('office_web_fetch'), '两次广播的改动都要落地');
+    assert.ok(!app.tools.has('office_help') && !app.tools.has('office_search_dispatch'), '两次广播的改动都要落地');
 });
 
 // ── 8. 代理：不进事务，但「被丢掉」必须说出来 ───────────────────────────────

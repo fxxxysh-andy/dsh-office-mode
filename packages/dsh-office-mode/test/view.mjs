@@ -10,7 +10,7 @@
  * 跑法：node test/view.mjs
  */
 import { existsSync, readdirSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 import { resolveConfig } from '../src/config.js';
 import { createMemory } from '../src/memory.js';
 import { pdfEngines } from '../src/pdf.js';
-import { buildSnapshot, EXPORT_VIEW_PATH, knownWorkspaces, noteWorkspace, registerMemoryView, resetWorkspaces, MEMORY_MUTATE_PATH, MEMORY_VIEW_PATH, MODEL_STATUS_PATH, MODEL_DOWNLOAD_PATH, FS_LIST_PATH, KB_UPLOAD_PATH, KB_ASSET_PATH, OCR_PATH, LLM_MODELS_PATH, GALLERY_PATH } from '../src/view.js';
+import { buildSnapshot, EXPORT_VIEW_PATH, knownWorkspaces, noteWorkspace, registerMemoryView, resetWorkspaces, MEMORY_MUTATE_PATH, MEMORY_VIEW_PATH, MODEL_STATUS_PATH, MODEL_DOWNLOAD_PATH, FS_LIST_PATH, KB_UPLOAD_PATH, KB_STAGE_PATH, KB_STAGE_PART_PATH, KB_STAGE_DROP_PATH, KB_ASSET_PATH, OCR_PATH, LLM_MODELS_PATH, GALLERY_PATH, readRawBodyToFile } from '../src/view.js';
 
 // 测试中间产物统一落在仓库根的 .office/runtime/tmp/<suite>/ 下（不再用包内的 test/.tmp）。
 const TMP = fileURLToPath(new URL('../../../.office/runtime/tmp/view/', import.meta.url));
@@ -531,13 +531,14 @@ await check('路由：注册快照 / 导出 / 写入 / 模型两条，且都可�
     const dispose = registerMemoryView(ctx, { getMemory: () => ({}) });
     // 第七十一轮起是两条（快照 / 导出）；第八十五轮加入写入口（面板的就地编辑）；
     // 第八十八轮加入模型状态与下载两条；第八十九轮加入目录浏览、知识库上传与图片资产三条；
-    // 第九十二轮加入宿主模型列表与图库两条。
-    assert.equal(ctx.routes.length, 11);
-    assert.deepEqual(ctx.routes.map((route) => route.path), [MEMORY_VIEW_PATH, EXPORT_VIEW_PATH, MEMORY_MUTATE_PATH, MODEL_STATUS_PATH, MODEL_DOWNLOAD_PATH, FS_LIST_PATH, KB_UPLOAD_PATH, LLM_MODELS_PATH, KB_ASSET_PATH, OCR_PATH, GALLERY_PATH]);
+    // 第九十二轮加入宿主模型列表与图库两条；第一百一十三轮加入大文件分片三条
+    // （暂存 / 取分片 / 丢弃），80 MB 的 PDF 才不需要先 base64 再套 107 MB 的 JSON。
+    assert.equal(ctx.routes.length, 14);
+    assert.deepEqual(ctx.routes.map((route) => route.path), [MEMORY_VIEW_PATH, EXPORT_VIEW_PATH, MEMORY_MUTATE_PATH, MODEL_STATUS_PATH, MODEL_DOWNLOAD_PATH, FS_LIST_PATH, KB_UPLOAD_PATH, KB_STAGE_PATH, KB_STAGE_PART_PATH, KB_STAGE_DROP_PATH, LLM_MODELS_PATH, KB_ASSET_PATH, OCR_PATH, GALLERY_PATH]);
     assert.ok(ctx.routes.every((route) => route.kind === 'exact'));
     assert.equal(typeof dispose, 'function');
     dispose();
-    assert.equal(ctx.routes.length, 0, '释放后十一条路由都应被摘掉');
+    assert.equal(ctx.routes.length, 0, '释放后十四条路由都应被摘掉');
 });
 
 await check('目录浏览路由：只列目录、绝对路径、可回到上一级（第八十九轮）', async () => {
@@ -764,6 +765,36 @@ function makeBigPdf(pageTexts) {
     return Buffer.from(pdf, 'latin1');
 }
 
+/** 造一份没有文本层的最小 PDF（每页只有一张 2×2 图片），用于整本扫描件的分片通道。 */
+function makeScanPdf(pageCount) {
+    const imageId = 3 + pageCount;
+    const contentStart = imageId + 1;
+    const infoId = contentStart + pageCount;
+    const objects = [];
+    objects.push('<< /Type /Catalog /Pages 2 0 R >>');
+    objects.push('<< /Type /Pages /Kids [' + Array.from({ length: pageCount }, (_v, index) => (3 + index) + ' 0 R').join(' ') + '] /Count ' + pageCount + ' >>');
+    for (let index = 0; index < pageCount; index += 1) {
+        objects.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im1 ' + imageId + ' 0 R >> >> /Contents ' + (contentStart + index) + ' 0 R >>');
+    }
+    objects.push('<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 12 >>\nstream\n\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\xff\nendstream');
+    for (let index = 0; index < pageCount; index += 1) {
+        const body = 'q 200 0 0 200 100 500 cm /Im1 Do Q';
+        objects.push('<< /Length ' + body.length + ' >>\nstream\n' + body + '\nendstream');
+    }
+    objects.push('<< /Title (Scan Test) /Producer (office-mode-test) >>');
+    let pdf = '%PDF-1.4\n';
+    const offsets = [];
+    objects.forEach((body, index) => {
+        offsets.push(pdf.length);
+        pdf += (index + 1) + ' 0 obj\n' + body + '\nendobj\n';
+    });
+    const xrefStart = pdf.length;
+    pdf += 'xref\n0 ' + (objects.length + 1) + '\n0000000000 65535 f \n';
+    for (const offset of offsets) pdf += String(offset).padStart(10, '0') + ' 00000 n \n';
+    pdf += 'trailer\n<< /Size ' + (objects.length + 1) + ' /Root 1 0 R /Info ' + infoId + ' 0 R >>\nstartxref\n' + xrefStart + '\n%%EOF\n';
+    return Buffer.from(pdf, 'latin1');
+}
+
 await check('知识库预览：只抽取不入库、不回路径，坏 PDF 与不支持的格式分开说（第九十四轮）', async () => {
     const { root } = await freshRoot();
     noteWorkspace(root);
@@ -903,6 +934,136 @@ await check('知识库预览：8–24 MB 的 PDF 自动按页拆分，逐份可�
     assert.deepEqual(after, before, '拆分临时目录要清掉');
 });
 
+await check('知识库分片：大 PDF 走原始体上传、暂存按页拆，入库按 token 取片不重传（第一百一十三轮）', async () => {
+    const { root } = await freshRoot();
+    noteWorkspace(root);
+    const memoryConfig = { kbDir: join(root, 'kb') };
+    const ctx = fakeCtx();
+    registerMemoryView(ctx, { getMemory: () => memoryConfig });
+    const stageRoute = ctx.routes.find((item) => item.path === KB_STAGE_PATH);
+    const partRoute = ctx.routes.find((item) => item.path === KB_STAGE_PART_PATH);
+    const dropRoute = ctx.routes.find((item) => item.path === KB_STAGE_DROP_PATH);
+    assert.ok(stageRoute && partRoute && dropRoute, '三条分片路由都要注册');
+
+    // 夹具：两页、每页 3 MB，再加 3 MB 注释 —— 超过 8 MB 的抽取上限，但不是 JSON 通道能收的。
+    const chunk = 'A'.repeat(3 * 1024 * 1024);
+    const pdf = Buffer.concat([makeBigPdf([chunk, chunk]), Buffer.from('\n%' + 'x'.repeat(3 * 1024 * 1024) + '\n', 'latin1')]);
+    const engines = await pdfEngines();
+    const staged = makeRes();
+    const stageUrl = KB_STAGE_PATH + '?cwd=' + encodeURIComponent(root) + '&name=' + encodeURIComponent('大书.pdf');
+    // 原始体：body 直接是 Buffer，不是 JSON、不是 base64。
+    await stageRoute.handler(makeReq({ url: stageUrl, headers: { 'content-type': 'application/pdf' }, body: pdf }), staged);
+    const stagedJson = JSON.parse(staged.body);
+    if (!engines.render.includes('fitz')) {
+        assert.equal(stagedJson.ok, false);
+        assert.match(stagedJson.error, /PyMuPDF/);
+        return '本机没有 PyMuPDF，分片暂存分支未测（只校验如实报错）';
+    }
+    assert.equal(stagedJson.ok, true, staged.body);
+    const token = stagedJson.result.token;
+    assert.match(token, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    assert.ok(stagedJson.result.parts.length >= 1);
+    assert.ok(stagedJson.result.parts.every((part) => part.data === undefined), '暂存回执不带分片正文');
+    assert.ok(stagedJson.result.parts.every((part) => part.chunks >= 0 && part.from >= 1));
+
+    // 分片正文按 token + index 取回；入库时不再重传这些字节。
+    const partRes = makeRes();
+    await partRoute.handler(makeReq({
+        url: KB_STAGE_PART_PATH + '?cwd=' + encodeURIComponent(root),
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: token, index: 0 }),
+    }), partRes);
+    const partJson = JSON.parse(partRes.body);
+    assert.equal(partJson.ok, true, partRes.body);
+    assert.equal(partJson.result.index, 0);
+    assert.ok(typeof partJson.result.data === 'string' && partJson.result.data.length > 0, '取分片要回 base64');
+
+    // 入库：kb-upload 的第三条通道（stage），请求体里只有 token 与 index。
+    const upload = makeRes();
+    const uploadRoute = ctx.routes.find((item) => item.path === KB_UPLOAD_PATH);
+    await uploadRoute.handler(makeReq({
+        url: KB_UPLOAD_PATH + '?cwd=' + encodeURIComponent(root),
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: stagedJson.result.parts[0].name, stage: { token: token, index: 0 } }),
+    }), upload);
+    const uploadJson = JSON.parse(upload.body);
+    assert.equal(uploadJson.ok, true, upload.body);
+    assert.equal(uploadJson.result.action, 'kb-ingest');
+    assert.ok(uploadJson.result.chunks > 0);
+
+    // 丢弃：入库只消化了第一片，其余分片还在暂存里，用户取消时要能整份清掉。
+    const drop = makeRes();
+    await dropRoute.handler(makeReq({
+        url: KB_STAGE_DROP_PATH + '?cwd=' + encodeURIComponent(root),
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: token }),
+    }), drop);
+    assert.equal(JSON.parse(drop.body).ok, true, drop.body);
+});
+
+await check('知识库分片：整本扫描件预估只回答「要识别」，确认后才识别并合并成一条文档（第一百一十六轮）', async () => {
+    const { root } = await freshRoot();
+    noteWorkspace(root);
+    const engines = await pdfEngines();
+    if (!engines.render.includes('fitz')) return '本机没有 PyMuPDF，整本扫描件的分片合并分支未测';
+    const memory = createMemory({ root, memory: { kbDir: join(root, 'kb') } });
+    const staged = await memory.kbStage({ name: '整本扫描.pdf', data: makeScanPdf(2) });
+    assert.ok(staged.token, '暂存要回 token');
+    assert.ok(staged.parts.every((part) => part.kind !== 'text'), '夹具必须没有文本层：' + JSON.stringify(staged.parts.map((one) => one.kind)));
+    let ocrCalls = 0;
+    const runner = async () => {
+        ocrCalls += 1;
+        return { text: '识别出来的第 ' + ocrCalls + ' 段正文。', pageCount: 1 };
+    };
+    // 预估：不识别、不写库、不消费暂存；回执要说清「要先识别」。
+    const estimate = await memory.kbUpload({
+        name: '整本扫描.pdf',
+        stage: { token: staged.token, merge: true },
+        aiEstimate: true,
+        ocr: 'auto',
+        ocrRunner: runner,
+    });
+    assert.equal(estimate.dryRun, true, JSON.stringify(estimate));
+    assert.equal(estimate.ocrNeeded, true, '整本没有文本层要能让面板显示「先识别」');
+    assert.ok(estimate.merged.ocrCandidates.length > 0, '预估不许识别，但必须报出待识别页段');
+    assert.equal(ocrCalls, 0, '预估阶段一次识别都不能发');
+    assert.equal((await memory.kbList()).total, 0, '预估不写库');
+    // 确认：同一份暂存带 runner 重走合并通道 —— 只识别一次，落成一条文档。
+    const saved = await memory.kbUpload({
+        name: '整本扫描.pdf',
+        stage: { token: staged.token, merge: true },
+        aiEstimate: false,
+        ocr: 'auto',
+        ocrRunner: runner,
+    });
+    assert.equal(saved.action, 'kb-ingest');
+    assert.ok(ocrCalls > 0, '确认后要真的识别');
+    assert.equal(saved.merged.ocrParts.length, ocrCalls, '每一段识别都要记进 ocrParts');
+    assert.equal(saved.merged.ocrPages, 2, '两页都要算进识别的页数');
+    const listed = await memory.kbList();
+    assert.equal(listed.total, 1, '整本扫描件只写一条文档');
+    const read = await memory.kbRead({ path: listed.items[0].path });
+    assert.ok(read.chunks.length > 0);
+    assert.match(read.chunks.map((chunk) => chunk.text).join('\n'), /识别出来的第 1 段正文/, '识别出来的正文要进块');
+});
+
+await check('请求体落盘：超过上限回 413，并清掉写了一半的临时文件（第一百二十九轮）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-view-stream-'));
+    const file = join(dir, 'body.bin');
+    try {
+        await assert.rejects(
+            () => readRawBodyToFile(makeReq({ headers: {}, body: 'x'.repeat(64) }), file, 16),
+            (error) => error?.status === 413 && error?.code === 'body_too_large',
+        );
+        for (let at = 0; at < 20 && existsSync(file); at += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(existsSync(file), false, '超限后不能留下半截文件');
+    } finally {
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+});
+
 await check('知识库上传：超过 33 MiB 的 JSON 请求体先回结构化 413，不再让浏览器只看到 socket 被掐（第九十八轮）', async () => {
     const { root } = await freshRoot();
     noteWorkspace(root);
@@ -994,6 +1155,97 @@ await check('写入路由：POST 走 memory-replace，拒绝 GET 与非 JSON（�
     assert.equal(JSON.parse(okRes.body).ok, true);
     const read = await instance.read({ layer: 'hot', query: '新的正文' });
     assert.ok(read.hot.items.some((item) => item.text === '新的正文。'), '写入要真的落盘，不是只回 200');
+});
+
+await check('写入路由：kb-compare 算出两块相似度，不再回「不认识的面板动作」（第一百一十三轮）', async () => {
+    const { root, memory } = await freshRoot({ embedding: { mode: 'local' } });
+    const instance = createMemory({ root, memory });
+    const left = '复盘要能复跑，指标要能对齐。'.repeat(60);
+    const right = '咖啡萃取要看水温、粉水比与研磨度。'.repeat(40);
+    await writeFile(join(root, 'compare.md'), '# 复盘\n\n' + left + '\n\n# 冲煮\n\n' + right, 'utf8');
+    const doc = await instance.kbIngest({ path: 'compare.md' });
+    // 向量在检索这一轮补齐（与面板真实顺序一致），再比。
+    await instance.kbSearch({ query: '复盘 复跑' });
+    const read = await instance.kbRead({ id: doc.docId });
+    assert.ok(read.chunks.length >= 2, '这份文档要至少切出两块');
+
+    noteWorkspace(root);
+    const ctx = fakeCtx();
+    registerMemoryView(ctx, { getMemory: () => memory });
+    const route = ctx.routes.find((item) => item.path === MEMORY_MUTATE_PATH);
+    assert.ok(route, '写入口要注册');
+
+    const res = makeRes();
+    await route.handler(makeReq({
+        url: MEMORY_MUTATE_PATH,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'kb-compare', a: read.chunks[0].id, b: read.chunks[1].id }),
+    }), res);
+    assert.equal(res.status, 200, res.body);
+    const body = JSON.parse(res.body);
+    assert.equal(body.ok, true, 'kb-compare 必须是认识的 action：' + res.body);
+    assert.equal(body.action, 'kb-compare');
+    assert.equal(body.result.action, 'kb-compare');
+    assert.ok(body.result.lexical.score >= 0 && body.result.lexical.score <= 1);
+    assert.equal(body.result.vector.available, true);
+    assert.equal(body.result.vector.dim, 256);
+    assert.equal(String(res.body).includes('不认识的面板动作'), false);
+
+    const bad = makeRes();
+    await route.handler(makeReq({
+        url: MEMORY_MUTATE_PATH,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'kb-nope' }),
+    }), bad);
+    assert.equal(bad.status, 400, '未知动作仍要 400');
+    assert.match(JSON.parse(bad.body).error, /不认识的面板动作/);
+});
+
+await check('写入路由：kb-embed 补齐历史块向量，kbstats 快照给覆盖数（第一百一十九轮）', async () => {
+    // 先「关着向量」入库：这就是现场那种 chunks 有、embeddings 为 0 的库。
+    const { root, memory: offConfig } = await freshRoot({ embedding: { mode: 'off' } });
+    const offInstance = createMemory({ root, memory: offConfig });
+    await writeFile(join(root, 'embed-route.md'), '# 甲\n\n关着向量入库的正文。\n\n# 乙\n\n咖啡萃取要看水温与研磨度。', 'utf8');
+    const doc = await offInstance.kbIngest({ path: 'embed-route.md' });
+    assert.ok(doc.chunks >= 2);
+    assert.equal(doc.embedding.pending, doc.chunks);
+
+    // 同一份库换一份「向量已打开」的配置：模拟用户改完设置，再点「补向量」。
+    const onConfig = { ...offConfig, embedding: { mode: 'local' } };
+    noteWorkspace(root);
+    const ctx = fakeCtx();
+    registerMemoryView(ctx, { getMemory: () => onConfig });
+    const route = ctx.routes.find((item) => item.path === MEMORY_MUTATE_PATH);
+
+    const res = makeRes();
+    await route.handler(makeReq({
+        url: MEMORY_MUTATE_PATH,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'kb-embed', limit: 200 }),
+    }), res);
+    assert.equal(res.status, 200, res.body);
+    const body = JSON.parse(res.body);
+    assert.equal(body.ok, true, 'kb-embed 必须是认识的 action：' + res.body);
+    assert.equal(body.action, 'kb-embed');
+    assert.equal(body.result.embedded, doc.chunks, '一次要把缺的全补上');
+    assert.equal(body.result.pending, 0);
+    assert.equal(body.result.route, 'local-hash');
+
+    const onInstance = createMemory({ root, memory: onConfig });
+    const read = await onInstance.kbRead({ id: doc.docId });
+    assert.ok(read.chunks.every((chunk) => chunk.embedded === true), '补完就应当每块都有向量');
+
+    // 快照：带 kbstats=1 才给覆盖数（普通浏览不为一个按钮打开 SQLite）。
+    const viewRoute = ctx.routes.find((item) => item.path === MEMORY_VIEW_PATH);
+    const withStats = makeRes();
+    await viewRoute.handler(makeReq({ method: 'GET', url: MEMORY_VIEW_PATH + '?cwd=' + encodeURIComponent(root) + '&kbstats=1' }), withStats);
+    const statsBody = JSON.parse(withStats.body);
+    assert.equal(statsBody.kbEmbedding.pending, 0, '补完之后待补数要归零：' + withStats.body);
+    assert.ok(statsBody.kbEmbedding.embedded >= doc.chunks);
+
+    const withoutStats = makeRes();
+    await viewRoute.handler(makeReq({ method: 'GET', url: MEMORY_VIEW_PATH + '?cwd=' + encodeURIComponent(root) }), withoutStats);
+    assert.equal(JSON.parse(withoutStats.body).kbEmbedding, null, '不带 kbstats 时不要为了按钮打开库');
 });
 
 await check('路由：未知工作目录一律 404，不会照路径去读盘', async () => {

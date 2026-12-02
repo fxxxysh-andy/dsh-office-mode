@@ -32,6 +32,7 @@ import {
 import { DEFAULT_THEME_ID, resolveTheme, toHex } from '../engine/theme.js';
 import { chartSpaceXml, normalizeChartSpec, presentationChartFrame } from './chart.js';
 import { latexToMath, looksLikeLatex, looksLikePlainFormula, mathPlain } from './ppt-math.js';
+import { topSlideLanguageIssues } from './slide-language.js';
 
 // ───────────────────────────────────────────────────────────────────────────
 // 常量：OOXML 里写死的固定部分
@@ -686,15 +687,77 @@ function fitParas(parasOf, widthEmu, heightEmu, sizes) {
     return last;
 }
 
-function fitTitle(text, widthEmu, heightEmu, sizes = [26, 24, 22, 20]) {
-    return fitParas(
-        (size) => [{
-            text: asString(text), sizePt: size, bold: true, color: '000000', lineSpacing: 1.08,
-        }],
-        widthEmu,
-        heightEmu,
-        sizes,
-    );
+/**
+ * 全篇「同一角色一个字号」的账本。
+ *
+ * 为什么需要它：fitParas 是按单个文本框找「放得下」的最大字号，于是同一页里
+ * 短标题 15pt、长标题 11pt，跨页更是 26pt 与 20pt 混排 —— 字号变成了内容的函数，
+ * 而不是层级的函数，读者看到的是参差。这里把「角色」当键：第一遍编译（collect）
+ * 只量不画，记下每个角色放得下的最大字号；第二遍用全篇最小值重画，长短不同的
+ * 同地位文字因此拿到同一个字号。代价是整篇的字号向最长的那一条看齐，所以内容
+ * 该删的时候会报出可执行的提示，而不是默默缩字。
+ *
+ * 只收「同一地位」的文字：标题、正文、卡片标题/正文、步骤正文、KPI 数字/标签等。
+ * 装饰性的固定字号（页码、序号圆、轴标签、图注）不参与 —— 它们本来就与内容长度无关。
+ */
+const ROLE_LABELS = {
+    slideTitle: '内容页标题',
+    coverTitle: '封面标题',
+    sectionTitle: '章节页标题',
+    closingTitle: '结束页标题',
+    bulletsBody: '要点正文',
+    quoteText: '引用文字',
+    statementText: '陈述文字',
+    cardTitle: '卡片标题',
+    cardBody: '卡片正文',
+    stepBody: '流程步骤正文',
+    compareTitle: '对比栏标题',
+    compareBody: '对比栏要点',
+    kpiValue: 'KPI 数字',
+    kpiLabel: 'KPI 标签',
+    imageTextBody: '图文页要点',
+    imageTextPara: '图文页正文',
+    timelineText: '时间线文字',
+    iconLabel: '图标格标题',
+    iconBody: '图标格说明',
+    agendaItem: '目录条目',
+    roadmapLabel: '路线图阶段名',
+    roadmapItems: '路线图要点',
+};
+
+/**
+ * 按「角色」取字号：collect 阶段量出并登记，定稿阶段读全篇统一值。
+ * 第二个参数 parasOf(size) 与 fitParas 一致，所以替换是逐处的、可回退的。
+ */
+function fitRole(ctx, role, parasOf, widthEmu, heightEmu, sizes) {
+    const plan = ctx.typography;
+    if (plan !== undefined && plan.collect === true) {
+        const fit = fitParas(parasOf, widthEmu, heightEmu, sizes);
+        const prev = ctx.typeSizes.get(role);
+        if (prev === undefined || fit.sizePt < prev) ctx.typeSizes.set(role, fit.sizePt);
+        return fit;
+    }
+    const base = plan?.sizes?.get(role);
+    if (base === undefined) return fitParas(parasOf, widthEmu, heightEmu, sizes);
+    const paras = parasOf(base);
+    const measured = measureParas(paras, widthEmu);
+    if (measured.neededPt <= heightEmu / EMU_PER_PT + 0.01) {
+        return { sizePt: base, paras, ...measured, fits: true };
+    }
+    // 理论上不会走到这里：base 是全篇最小值，必然放得下。留兜底是为了
+    // 「一个角色被不同版式复用、或者一页明显比别人挤」时不至于把字直接画出框外。
+    const need = Math.ceil(measured.neededPt);
+    const avail = Math.floor(heightEmu / EMU_PER_PT);
+    const smaller = sizes.filter((size) => size < base);
+    if (smaller.length === 0) {
+        ctx.notes.push(`第 ${ctx.page} 页 ${ROLE_LABELS[role] ?? role}：按全篇统一 ${base}pt 放不下`
+            + `（估算需要 ${need}pt 高，可用 ${avail}pt），已是最小字号 —— 建议删减这一页的内容或分页`);
+        return { ...measured, sizePt: base, fits: false, base };
+    }
+    const fallback = fitParas(parasOf, widthEmu, heightEmu, smaller);
+    ctx.notes.push(`第 ${ctx.page} 页 ${ROLE_LABELS[role] ?? role}：按全篇统一 ${base}pt 放不下`
+        + `（估算需要 ${need}pt 高，可用 ${avail}pt），本处已退到 ${fallback.sizePt}pt —— 建议删减这一页的内容或分页`);
+    return { ...fallback, fits: false, base };
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1628,26 +1691,62 @@ function addFooter(sink, ctx, label, options = {}) {
 }
 
 /** 内容页顶部：浅色带 + 标题 + 强调短线。标题层级靠色带与色块建立，不靠占位符。 */
+/**
+ * 内容页的标题区样式。从版式方法的数据里读 chrome / titleAlign，缺省保持
+ * 一百多轮以来的「浅色标题带 + 左对齐标题」——不写就是老样子，写了才换骨架。
+ *
+ * chrome:
+ *   band（默认）浅色标题带；plain 只有一条细线；accent 左侧一条强调竖带；
+ *   inverse 标题带用主色反白。相邻页换一下 chrome，整篇的节奏就不会一面到底。
+ * titleAlign: 'ctr' 把标题与强调线居中（默认左对齐）。
+ */
+function pageChrome(data) {
+    const options = {};
+    const chrome = asString(data?.chrome).trim().toLowerCase();
+    if (chrome !== '') options.style = chrome;
+    const align = asString(data?.titleAlign).trim().toLowerCase();
+    if (align === 'ctr' || align === 'center') options.align = 'ctr';
+    return options;
+}
+
+const CHROME_STYLES = new Set(['band', 'plain', 'accent', 'inverse']);
+
 function addContentChrome(sink, ctx, title, options = {}) {
     const { g, pal } = ctx;
-    addRect(sink, { x: 0, y: 0, w: g.cx, h: g.titleBandH, fill: pal.band, name: 'Title Band' });
+    const style = CHROME_STYLES.has(asString(options.style)) ? asString(options.style) : 'band';
+    const align = options.align === 'ctr' ? 'ctr' : 'l';
+    if (style === 'inverse') {
+        addRect(sink, { x: 0, y: 0, w: g.cx, h: g.titleBandH, fill: pal.primary, name: 'Title Band' });
+    } else if (style === 'band') {
+        addRect(sink, { x: 0, y: 0, w: g.cx, h: g.titleBandH, fill: pal.band, name: 'Title Band' });
+    } else if (style === 'accent') {
+        addRect(sink, { x: 0, y: 0, w: cmToEmu(0.34), h: g.titleBandH, fill: pal.accent, name: 'Title Band' });
+    }
+    // 标题带的下缘细线是所有样式的共同收口：plain 只剩这一条线
     addRect(sink, {
         x: 0, y: g.titleBandH - cmToEmu(0.04), w: g.cx, h: cmToEmu(0.04),
         fill: pal.bandLine, name: 'Title Band Rule',
     });
     // 标题同样横贯整幅版心：分栏页上标题缩到半幅会显得整页没对齐（新-6）
     const boxW = (g.fullContentW ?? g.contentW) - cmToEmu(1.4);
-    const fit = fitTitle(title, boxW, g.titleH);
+    const titleColor = style === 'inverse' ? pal.onPrimary : pal.primary;
+    const fit = fitRole(ctx, 'slideTitle', (size) => [{
+        text: asString(title), sizePt: size, bold: true, color: titleColor, lineSpacing: 1.08,
+    }], boxW, g.titleH, [26, 24, 22, 20]);
     addText(sink, ctx, {
-        x: g.margin, y: g.titleY, w: boxW, h: g.titleH, anchor: 'ctr',
-        name: 'Title', autofit: false, defaultColor: pal.primary, title: true,
+        x: align === 'ctr' ? 0 : g.margin,
+        y: g.titleY,
+        w: align === 'ctr' ? g.cx : boxW,
+        h: g.titleH, anchor: 'ctr',
+        name: 'Title', autofit: false, defaultColor: titleColor, title: true,
         paras: [{
             text: asString(title), sizePt: fit.sizePt, bold: true,
-            color: pal.primary, lineSpacing: 1.08, align: 'l',
+            color: titleColor, lineSpacing: 1.08, align,
         }],
     });
     addRect(sink, {
-        x: g.margin, y: g.ruleY, w: cmToEmu(2.4), h: g.ruleH,
+        x: align === 'ctr' ? Math.round(g.cx / 2 - cmToEmu(1.2)) : g.margin,
+        y: g.ruleY, w: cmToEmu(2.4), h: g.ruleH,
         fill: pal.accent, name: 'Title Accent',
     });
     if (options.footer !== false) addFooter(sink, ctx, options.footerLabel ?? ctx.docTitle);
@@ -1667,14 +1766,9 @@ function renderCover(sink, ctx, data) {
     const titleY = Math.round(g.cy * 0.40);
     const titleW = g.contentW - cmToEmu(1.6);
     const runs = asArray(data.runs);
-    const fit = fitParas(
-        (size) => [{
-            text: title, runs, sizePt: size, bold: true, color: pal.coverText, lineSpacing: 1.12,
-        }],
-        titleW,
-        cmToEmu(3.6),
-        [40, 36, 32, 28, 26],
-    );
+    const fit = fitRole(ctx, 'coverTitle', (size) => [{
+        text: title, runs, sizePt: size, bold: true, color: pal.coverText, lineSpacing: 1.12,
+    }], titleW, cmToEmu(3.6), [40, 36, 32, 28, 26]);
     addRect(sink, {
         x: g.cx - cmToEmu(3.6), y: -cmToEmu(2.2), w: cmToEmu(9.6), h: cmToEmu(9.6),
         fill: { color: pal.coverText, alpha: 7 }, prst: 'ellipse', name: 'Cover Glow',
@@ -1731,12 +1825,9 @@ function renderSection(sink, ctx, data) {
     const title = asString(data.title);
     const titleW = g.contentW - cmToEmu(1.4);
     const runs = asArray(data.runs);
-    const fit = fitParas(
-        (size) => [{ text: title, runs, sizePt: size, bold: true, color: pal.primary, lineSpacing: 1.1 }],
-        titleW,
-        cmToEmu(2.2),
-        [34, 30, 26, 24, 22],
-    );
+    const fit = fitRole(ctx, 'sectionTitle', (size) => [
+        { text: title, runs, sizePt: size, bold: true, color: pal.primary, lineSpacing: 1.1 },
+    ], titleW, cmToEmu(2.2), [34, 30, 26, 24, 22]);
     addRect(sink, { x: 0, y: 0, w: cmToEmu(0.42), h: g.cy, fill: pal.primary, name: 'Section Spine' });
     addText(sink, ctx, {
         x: g.margin, y: Math.round(g.cy * 0.24), w: cmToEmu(9), h: cmToEmu(4.0),
@@ -1776,7 +1867,7 @@ function renderBullets(sink, ctx, data) {
             level: asNumber(item.level, 1),
         }
         : { text: asString(item), level: 1 }));
-    const chrome = addContentChrome(sink, ctx, data.title);
+    const chrome = addContentChrome(sink, ctx, data.title, pageChrome(data));
     const columnCount = Math.max(1, Math.min(2, Math.floor(asNumber(data.columns, 1))));
     const columns = [];
     if (columnCount === 2 && items.length >= 4) {
@@ -1790,12 +1881,8 @@ function renderBullets(sink, ctx, data) {
     const gutter = cmToEmu(0.9);
     const columnW = Math.round((g.contentW - gutter * (columns.length - 1)) / columns.length);
     const sizes = [18, 17, 16, 15, 14, 13];
-    const fitted = columns.map((columnItems) => fitParas(
-        (size) => buildBulletParas(columnItems, size, pal),
-        columnW,
-        g.bodyH,
-        sizes,
-    ));
+    const fitted = columns.map((columnItems) => fitRole(ctx, 'bulletsBody',
+        (size) => buildBulletParas(columnItems, size, pal), columnW, g.bodyH, sizes));
     const size = Math.min(...fitted.map((item) => item.sizePt));
     columns.forEach((columnItems, index) => {
         const paras = buildBulletParas(columnItems, size, pal);
@@ -1837,7 +1924,7 @@ function renderBullets(sink, ctx, data) {
  */
 function renderChart(sink, ctx, data) {
     const { g, pal } = ctx;
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     ctx.chartSpecs.push(data.spec);
     const chartIndex = ctx.chartSpecs.length;
     const relId = sink.nextRelId();
@@ -1864,7 +1951,7 @@ function renderChart(sink, ctx, data) {
 
 function renderTable(sink, ctx, data) {
     const { g, pal } = ctx;
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const layout = layoutTable(data, g, pal, ctx.page, ctx.notes);
     if (layout === undefined) {
         return { title: asString(data.title), layout: undefined, columns: 0, rows: 0, merges: 0 };
@@ -1982,14 +2069,9 @@ function renderQuote(sink, ctx, data) {
     const textW = g.contentW - cmToEmu(0.9);
     const textY = Math.round(g.cy * 0.33);
     const textH = Math.round(g.cy * 0.36);
-    const fit = fitParas(
-        (size) => [{
-            text, runs, sizePt: size, bold: false, color: pal.text, lineSpacing: 1.36, align: 'l',
-        }],
-        textW,
-        textH,
-        [28, 26, 24, 22, 20, 18],
-    );
+    const fit = fitRole(ctx, 'quoteText', (size) => [{
+        text, runs, sizePt: size, bold: false, color: pal.text, lineSpacing: 1.36, align: 'l',
+    }], textW, textH, [28, 26, 24, 22, 20, 18]);
     addText(sink, ctx, {
         x: g.margin + cmToEmu(0.55), y: Math.round(g.cy * 0.15), w: cmToEmu(3.4), h: cmToEmu(2.6),
         anchor: 'b', name: 'Quote Mark', autofit: false,
@@ -2024,12 +2106,9 @@ function renderStatement(sink, ctx, data) {
     // 在浅色主题上同样靠这一条才看得见
     const statementColor = ctx.theme.dark === true ? pal.onPrimary : pal.text;
     const subColor = ctx.theme.dark === true ? colorMix(pal.primary, pal.onPrimary, 0.72) : pal.muted;
-    const fit = fitParas(
-        (size) => [{ text, runs, sizePt: size, bold: true, color: statementColor, lineSpacing: 1.2, align: 'ctr' }],
-        g.contentW - cmToEmu(1.2),
-        Math.round(g.cy * 0.34),
-        [36, 32, 28, 24, 20],
-    );
+    const fit = fitRole(ctx, 'statementText', (size) => [
+        { text, runs, sizePt: size, bold: true, color: statementColor, lineSpacing: 1.2, align: 'ctr' },
+    ], g.contentW - cmToEmu(1.2), Math.round(g.cy * 0.34), [36, 32, 28, 24, 20]);
     addRect(sink, {
         x: Math.round(g.cx / 2 - cmToEmu(1.2)), y: Math.round(g.cy * 0.235),
         w: cmToEmu(2.4), h: cmToEmu(0.13), fill: pal.accent, name: 'Statement Accent',
@@ -2374,7 +2453,7 @@ function renderImage(sink, ctx, data) {
     const caption = asString(data.caption);
     const captionH = caption === '' ? 0 : cmToEmu(1.0);
     const areaH = Math.max(cmToEmu(3), g.bodyH - captionH - cmToEmu(0.25));
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const box = placeholderOf(media)
         ? missingBox(g.margin, g.bodyY, g.contentW, areaH)
         : mediaBox(media, boxSpec, { x: g.margin, contentW: g.contentW, y: g.bodyY, h: areaH }, ctx);
@@ -2411,7 +2490,7 @@ function renderImages(sink, ctx, data) {
     const columns = asNumber(data.columns, 2) === 3 ? 3 : 2;
     const gapCm = Math.min(2, Math.max(0, asNumber(data.gapCm, 0.4)));
     const fit = imageFit(data.fit, ctx.notes);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
 
     const cells = items.map((item) => ({ item, media: ctx.mediaOf(item.path) }));
     const cellW = Math.round((g.contentW - cmToEmu(gapCm) * (columns - 1)) / columns);
@@ -2454,12 +2533,9 @@ function renderClosing(sink, ctx, data) {
     addRect(sink, {
         x: 0, y: g.cy - cmToEmu(1.1), w: g.cx, h: cmToEmu(1.1), fill: pal.coverBand, name: 'Closing Band',
     });
-    const fit = fitParas(
-        (size) => [{ text: title, runs, sizePt: size, bold: true, color: pal.coverText, align: 'ctr', lineSpacing: 1.15 }],
-        g.contentW - cmToEmu(1.2),
-        Math.round(g.cy * 0.18),
-        [40, 36, 32, 28],
-    );
+    const fit = fitRole(ctx, 'closingTitle', (size) => [
+        { text: title, runs, sizePt: size, bold: true, color: pal.coverText, align: 'ctr', lineSpacing: 1.15 },
+    ], g.contentW - cmToEmu(1.2), Math.round(g.cy * 0.18), [40, 36, 32, 28]);
     addText(sink, ctx, {
         x: g.margin, y: Math.round(g.cy * 0.34), w: g.contentW, h: Math.round(g.cy * 0.18),
         anchor: 'ctr', name: 'Title', autofit: false, title: true,
@@ -2706,11 +2782,14 @@ function iconCellNeedCm(item, cellW, pal, opts) {
  * preferH 是内容算出来的需要高度：比均分高度小就按内容收，
  * 返回的 offsetY 让整块网格在版心内垂直居中（不传 preferH 时行为与从前一致）。
  */
-function cardGrid(box, count, columns, gap, preferH) {
+function cardGrid(box, count, columns, gap, preferH, fill = false) {
     const rows = Math.max(1, Math.ceil(count / columns));
     const cardW = (box.w - gap * (columns - 1)) / columns;
     const fillH = (box.h - gap * (rows - 1)) / rows;
-    const cardH = preferH === undefined ? fillH : Math.max(1.8, Math.min(fillH, preferH));
+    // fill:true 是「内容不够、版面来凑」的显式选择：卡片铺满版心，而不是按内容收高后
+    // 在页面上留下一条空带。默认仍按内容收（第六十九轮的口径），避免把两行字的卡
+    // 撑成一整页空框。
+    const cardH = fill ? fillH : (preferH === undefined ? fillH : Math.max(1.8, Math.min(fillH, preferH)));
     const usedH = cardH * rows + gap * (rows - 1);
     return {
         rows,
@@ -2718,7 +2797,7 @@ function cardGrid(box, count, columns, gap, preferH) {
         cardH,
         fillH,
         usedH,
-        offsetY: Math.max(0, (box.h - usedH) / 2),
+        offsetY: fill ? 0 : Math.max(0, (box.h - usedH) / 2),
     };
 }
 
@@ -2807,33 +2886,114 @@ function addCardHead(sink, ctx, opts) {
     return info;
 }
 
+/** 由数量反推列数（columns:'auto'）：密而不挤，默认按这个经验值来。 */
+function columnsAuto(count) {
+    if (count <= 2) return Math.max(1, count);
+    if (count === 3) return 3;
+    if (count === 4) return 2;
+    if (count <= 6) return 3;
+    return 4;
+}
+
+/**
+ * bento 布局：把卡片按 span（列跨）/ rows（行跨）放进网格，返回每张卡的实际方块。
+ * 未声明跨度的第一张（且卡片够多、列够宽）默认 span=2, rows=2 —— 一处大卡配若干小卡，
+ * 是「不再是一排排等大方块」的最小改动，其余卡片仍按顺序填。
+ */
+function bentoLayout(items, columns, box, gap, ctx) {
+    const spans = items.map((item, index) => {
+        let span = Math.round(asNumber(item.span, 0));
+        let rows = Math.round(asNumber(item.rows, 0));
+        if (span <= 0 && rows <= 0 && index === 0 && items.length >= 3 && columns >= 3) {
+            span = 2;
+            rows = 2;
+        }
+        span = Math.min(columns, Math.max(1, span > 0 ? span : 1));
+        rows = Math.min(3, Math.max(1, rows > 0 ? rows : 1));
+        return { span, rows };
+    });
+    const occupied = [];
+    const free = (row, col, span, rows) => {
+        for (let r = row; r < row + rows; r += 1) {
+            for (let c = col; c < col + span; c += 1) {
+                if (occupied[r]?.[c] === true) return false;
+            }
+        }
+        return true;
+    };
+    const take = (row, col, span, rows) => {
+        for (let r = row; r < row + rows; r += 1) {
+            occupied[r] = occupied[r] ?? [];
+            for (let c = col; c < col + span; c += 1) occupied[r][c] = true;
+        }
+    };
+    const slots = spans.map(({ span, rows }) => {
+        for (let row = 0; row < 64; row += 1) {
+            for (let col = 0; col + span <= columns; col += 1) {
+                if (free(row, col, span, rows)) {
+                    take(row, col, span, rows);
+                    return { row, col, span, rows };
+                }
+            }
+        }
+        return { row: 0, col: 0, span: 1, rows: 1 };
+    });
+    const rowCount = Math.max(1, ...slots.map((slot) => slot.row + slot.rows));
+    const colW = (box.w - gap * (columns - 1)) / columns;
+    const rowH = (box.h - gap * (rowCount - 1)) / rowCount;
+    if (rowH < 1.8) {
+        ctx.notes.push(`第 ${ctx.page} 页 cards：bento 排成 ${rowCount} 行后每行只有 ${cm1(Math.max(0, rowH))}cm 高，`
+            + '跨行卡片会被压扁，建议减少卡片或分页');
+    }
+    const cells = slots.map((slot) => ({
+        x: box.x + slot.col * (colW + gap),
+        y: box.y + slot.row * (rowH + gap),
+        w: colW * slot.span + gap * (slot.span - 1),
+        h: rowH * slot.rows + gap * (slot.rows - 1),
+    }));
+    return { cells, rows: rowCount, colW, rowH };
+}
+
 /**
  * 卡片网格（deck.cards）。
- * columns 支持 1~4（默认 2）；每张卡的正文按字号阶梯找「放得下」的那一档，
- * 找不到就带着真实数字进 warnings —— 与版式页共用同一套量算。
+ * columns 支持 1~4（默认 2）或 'auto'（按数量选列）；variant:'bento' 时默认 3 列，
+ * 卡片可用 span/rows 跨列跨行（首张在大卡位时默认 2×2）。每张卡的正文按字号阶梯
+ * 找「放得下」的那一档，找不到就带着真实数字进 warnings —— 与版式页共用同一套量算。
  */
 function renderCards(sink, ctx, data) {
     const { pal } = ctx;
     const box = contentBox(ctx);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const items = helperItems(data.items);
-    const columns = helperColumns(data.columns, 2, ctx, [1, 2, 3, 4]);
+    const bento = asString(data.variant).trim().toLowerCase() === 'bento';
+    const autoColumns = asString(data.columns).trim().toLowerCase() === 'auto';
+    // 'auto' 不能交给 helperColumns：它会把 'auto' 当数字解析再报「列数非法」
+    const baseColumns = autoColumns
+        ? columnsAuto(Math.max(1, items.length))
+        : helperColumns(data.columns, bento ? 3 : 2, ctx, [1, 2, 3, 4]);
+    const columns = Math.max(1, Math.min(4, baseColumns));
     const gap = Math.max(0, asNumber(data.gapCm, 0.5));
     const radius = Math.max(0, asNumber(data.radius, 0.22));
     const numbered = data.numbered === true;
     const iconSize = Math.max(0, asNumber(data.iconSizeCm, 0.9));
     const fill = helperCardFill(data.cardFill, ctx);
     const line = helperCardLine(data.cardLine, ctx);
-    // 卡片高度跟着内容走：先按列宽量出需要多高，再让网格按它收高并垂直居中
+    const stretch = data.fill === true;
+    // 默认卡片高度跟着内容走：先按列宽量出需要多高，再让网格按它收高并垂直居中；
+    // fill:true 时 cardGrid 直接铺满版心，preferH 只用于量字号。
     const measureW = (box.w - gap * (columns - 1)) / columns;
     const preferH = items.length === 0
         ? undefined
         : Math.max(...items.map((item) => cardNeedCm(item, measureW, pal)));
-    const grid = cardGrid(box, Math.max(1, items.length), columns, gap, preferH);
+    const grid = cardGrid(box, Math.max(1, items.length), columns, gap, preferH, stretch);
+    const layout = bento ? bentoLayout(items, columns, box, gap, ctx) : null;
     const info = {
-        title: asString(data.title), count: items.length, columns, rows: grid.rows,
+        title: asString(data.title), count: items.length, columns, rows: layout === null ? grid.rows : layout.rows,
+        variant: bento ? 'bento' : 'grid',
         numbered, iconCount: 0, cards: [], kinds: {}, shapes: 0,
-        cardW: grid.cardW, cardH: grid.cardH, minCardH: 1.8,
+        cardW: layout === null ? grid.cardW : layout.colW,
+        cardH: layout === null ? grid.cardH : layout.rowH,
+        minCardH: 1.8, fill: stretch,
     };
     if (items.length === 0) {
         ctx.notes.push(`第 ${ctx.page} 页 cards 没有任何卡片，该页只有标题`);
@@ -2841,7 +3001,7 @@ function renderCards(sink, ctx, data) {
     }
     // 卡片数量 × 网格容量：行高不足 1.8cm 时卡片会被压成一条，读者失去层次
     const maxRows = Math.max(1, Math.floor((box.h + gap) / (info.minCardH + gap)));
-    const overflow = grid.rows > maxRows;
+    const overflow = layout === null && grid.rows > maxRows;
     if (overflow) {
         // 网格本身溢出时不再逐张报「正文放不下」：40 张卡就是 40 条重复告警，
         // 真正可操作的那一条（数量超出列数×行数）会被埋掉
@@ -2850,31 +3010,39 @@ function renderCards(sink, ctx, data) {
             + '建议减少卡片或分页');
     }
     const sizes = [13, 12, 11, 10.5, 10, 9.5, 9];
-    items.forEach((item, index) => {
+    // 两种网格最终都落成「每张卡一个方块」，画卡代码只写一份
+    const cells = items.map((item, index) => {
+        if (layout !== null) return layout.cells[index];
         const col = index % columns;
         const row = Math.floor(index / columns);
-        const x = rowStartX(box, grid, row, items.length, columns, gap) + col * (grid.cardW + gap);
-        const y = box.y + grid.offsetY + row * (grid.cardH + gap);
+        return {
+            x: rowStartX(box, grid, row, items.length, columns, gap) + col * (grid.cardW + gap),
+            y: box.y + grid.offsetY + row * (grid.cardH + gap),
+            w: grid.cardW,
+            h: grid.cardH,
+        };
+    });
+    items.forEach((item, index) => {
+        const cell = cells[index];
+        const x = cell.x;
+        const y = cell.y;
         const accent = toHex(asString(item.accent, '') === '' ? cycleAccent(pal, index) : item.accent);
         const name = `Card ${index + 1}`;
         addCardBox(sink, ctx, {
-            name, x, y, w: grid.cardW, h: grid.cardH,
+            name, x, y, w: cell.w, h: cell.h,
             fill, line, radius, shadow: data.shadow === true,
         });
         info.shapes += 1;
         bump(info.kinds, 'roundRect');
         const head = addCardHead(sink, ctx, {
-            name, item, accent, index, x, y, w: grid.cardW, h: grid.cardH,
+            name, item, accent, index, x, y, w: cell.w, h: cell.h,
             headH: 0.95, pad: 0.3, iconSize, numbered, kinds: info.kinds,
         });
         info.shapes += head.shapes;
         info.iconCount += head.icons;
-        const titleFit = fitTitle(
-            asString(item.title), cmToEmu(head.titleW), cmToEmu(0.95), [15, 14, 13, 12, 11],
-        );
-        if (!titleFit.fits && !overflow) {
-            ctx.notes.push(`第 ${ctx.page} 页 cards 第 ${index + 1} 张卡片标题过长，已压到最小 ${titleFit.sizePt}pt`);
-        }
+        const titleFit = fitRole(ctx, 'cardTitle', (size) => [{
+            text: asString(item.title), sizePt: size, bold: true, color: pal.text, lineSpacing: 1.1, align: 'l',
+        }], cmToEmu(head.titleW), cmToEmu(0.95), [15, 14, 13, 12, 11]);
         addText(sink, ctx, {
             x: cmToEmu(head.titleX), y: cmToEmu(y + 0.3), w: cmToEmu(head.titleW), h: cmToEmu(0.95),
             anchor: 'ctr', name: `${name} Title`, autofit: false,
@@ -2886,27 +3054,17 @@ function renderCards(sink, ctx, data) {
         const runs = asArray(item.runs);
         const bodyText = asString(item.body) || runText(runs);
         const bodyH = Math.max(0.3, head.bodyH);
-        const bodyFit = fitParas(
-            (size) => [{
-                text: bodyText, runs, sizePt: size, color: pal.muted, lineSpacing: 1.3, align: 'l',
-            }],
-            cmToEmu(Math.max(1, grid.cardW - 0.6)),
-            cmToEmu(bodyH),
-            sizes,
-        );
-        if (bodyText !== '' && !bodyFit.fits && !overflow) {
-            ctx.notes.push(`第 ${ctx.page} 页 cards 第 ${index + 1} 张卡片正文放不下，`
-                + `压缩到最小 ${bodyFit.sizePt}pt 仍需要 ${Math.ceil(bodyFit.neededPt)}pt 高，`
-                + `可用只有 ${Math.floor(cmToEmu(bodyH) / EMU_PER_PT)}pt`);
-        }
+        const bodyFit = fitRole(ctx, 'cardBody', (size) => [{
+            text: bodyText, runs, sizePt: size, color: pal.muted, lineSpacing: 1.3, align: 'l',
+        }], cmToEmu(Math.max(1, cell.w - 0.6)), cmToEmu(bodyH), sizes);
         addText(sink, ctx, {
-            x: cmToEmu(x + 0.3), y: cmToEmu(head.bodyY), w: cmToEmu(Math.max(1, grid.cardW - 0.6)),
-            h: cmToEmu(bodyH), anchor: 't', name: `${name} Body`, autofit: false,
+            x: cmToEmu(x + 0.3), y: cmToEmu(head.bodyY), w: cmToEmu(Math.max(1, cell.w - 0.6)),
+            h: cmToEmu(bodyH), anchor: stretch ? 'ctr' : 't', name: `${name} Body`, autofit: false,
             paras: [{
                 text: bodyText, runs, sizePt: bodyFit.sizePt, color: pal.muted, lineSpacing: 1.3, align: 'l',
             }],
         });
-        info.cards.push({ x, y, w: grid.cardW, h: grid.cardH, name, title: asString(item.title) });
+        info.cards.push({ x, y, w: cell.w, h: cell.h, name, title: asString(item.title) });
     });
     return info;
 }
@@ -2919,7 +3077,7 @@ function renderCards(sink, ctx, data) {
 function renderSteps(sink, ctx, data) {
     const { pal } = ctx;
     const box = contentBox(ctx);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const items = helperItems(data.items);
     const raw = asString(data.direction, 'horizontal').trim().toLowerCase();
     let direction = 'horizontal';
@@ -2973,17 +3131,9 @@ function renderSteps(sink, ctx, data) {
                 }],
             });
             const bodyH = Math.max(0.3, head.bodyH);
-            const fit = fitParas(
-                (size) => [{
-                    text: asString(item.body), sizePt: size, color: pal.muted, lineSpacing: 1.3, align: 'l',
-                }],
-                cmToEmu(Math.max(1, stepW - pad * 2)),
-                cmToEmu(bodyH),
-                [12, 11, 10.5, 10, 9.5, 9],
-            );
-            if (asString(item.body) !== '' && !fit.fits) {
-                ctx.notes.push(`第 ${ctx.page} 页 steps 第 ${index + 1} 步正文放不下，已压到最小 ${fit.sizePt}pt`);
-            }
+            const fit = fitRole(ctx, 'stepBody', (size) => [{
+                text: asString(item.body), sizePt: size, color: pal.muted, lineSpacing: 1.3, align: 'l',
+            }], cmToEmu(Math.max(1, stepW - pad * 2)), cmToEmu(bodyH), [12, 11, 10.5, 10, 9.5, 9]);
             addText(sink, ctx, {
                 x: cmToEmu(x + pad), y: cmToEmu(head.bodyY), w: cmToEmu(Math.max(1, stepW - pad * 2)),
                 h: cmToEmu(bodyH), anchor: 't', name: `${name} Body`, autofit: false,
@@ -3032,17 +3182,9 @@ function renderSteps(sink, ctx, data) {
             }],
         });
         const bodyH = Math.max(0.3, head.bodyH);
-        const fit = fitParas(
-            (size) => [{
-                text: asString(item.body), sizePt: size, color: pal.muted, lineSpacing: 1.3, align: 'l',
-            }],
-            cmToEmu(Math.max(1, box.w - pad * 2)),
-            cmToEmu(bodyH),
-            [12, 11, 10.5, 10, 9.5, 9],
-        );
-        if (asString(item.body) !== '' && !fit.fits) {
-            ctx.notes.push(`第 ${ctx.page} 页 steps 第 ${index + 1} 步正文放不下，已压到最小 ${fit.sizePt}pt`);
-        }
+        const fit = fitRole(ctx, 'stepBody', (size) => [{
+            text: asString(item.body), sizePt: size, color: pal.muted, lineSpacing: 1.3, align: 'l',
+        }], cmToEmu(Math.max(1, box.w - pad * 2)), cmToEmu(bodyH), [12, 11, 10.5, 10, 9.5, 9]);
         addText(sink, ctx, {
             x: cmToEmu(box.x + pad), y: cmToEmu(head.bodyY), w: cmToEmu(Math.max(1, box.w - pad * 2)),
             h: cmToEmu(bodyH), anchor: 't', name: `${name} Body`, autofit: false,
@@ -3070,7 +3212,7 @@ function renderSteps(sink, ctx, data) {
 function renderCompare(sink, ctx, data) {
     const { pal } = ctx;
     const box = contentBox(ctx);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const gap = Math.max(0.3, asNumber(data.gapCm, 0.7));
     const dividerRaw = data.divider;
     const showDivider = dividerRaw !== false && dividerRaw !== 'none' && dividerRaw !== null;
@@ -3120,7 +3262,9 @@ function renderCompare(sink, ctx, data) {
         bump(info.kinds, 'roundRect');
         // 标题用强调色 + 一条强调细线：不画整条色带，色带是方角的，压在圆角卡上会露边
         const title = asString(spec.title);
-        const titleFit = fitTitle(title, cmToEmu(colW - pad * 2), cmToEmu(0.95), [16, 15, 14, 13, 12]);
+        const titleFit = fitRole(ctx, 'compareTitle', (size) => [
+            { text: title, sizePt: size, bold: true, color: accent, lineSpacing: 1.1, align: 'l' },
+        ], cmToEmu(colW - pad * 2), cmToEmu(0.95), [16, 15, 14, 13, 12]);
         addText(sink, ctx, {
             x: cmToEmu(side.x + pad), y: cmToEmu(cardY + 0.28), w: cmToEmu(colW - pad * 2), h: cmToEmu(0.95),
             anchor: 'ctr', name: `${name} Title`, autofit: false,
@@ -3144,11 +3288,8 @@ function renderCompare(sink, ctx, data) {
             lineSpacing: 1.3,
             spaceBeforePt: index === 0 ? 0 : 8,
         }));
-        const fit = fitParas(parasOf, cmToEmu(colW - pad * 2), cmToEmu(Math.max(0.3, bodyH)), [14, 13, 12, 11, 10.5, 10]);
-        if (items.length > 0 && !fit.fits) {
-            ctx.notes.push(`第 ${ctx.page} 页 compare ${side.key === 'left' ? '左' : '右'}栏 ${items.length} 条要点放不下，`
-                + `已压到最小 ${fit.sizePt}pt，建议精简条目或缩短文字`);
-        }
+        const fit = fitRole(ctx, 'compareBody', parasOf, cmToEmu(colW - pad * 2),
+            cmToEmu(Math.max(0.3, bodyH)), [14, 13, 12, 11, 10.5, 10]);
         addText(sink, ctx, {
             x: cmToEmu(side.x + pad), y: cmToEmu(bodyY), w: cmToEmu(colW - pad * 2),
             h: cmToEmu(Math.max(0.3, bodyH)), anchor: 't', name: `${name} Items`, autofit: false,
@@ -3174,7 +3315,7 @@ function renderCompare(sink, ctx, data) {
 function renderKpi(sink, ctx, data) {
     const { pal } = ctx;
     const box = contentBox(ctx);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const items = helperItems(data.items);
     const fallback = Math.min(4, Math.max(1, items.length));
     const columns = helperColumns(data.columns, fallback, ctx, [1, 2, 3, 4]);
@@ -3209,20 +3350,15 @@ function renderKpi(sink, ctx, data) {
         const value = asString(item.value);
         const unit = asString(item.unit);
         const valueH = Math.max(1.2, grid.cardH * 0.52);
-        const fit = fitParas(
-            (size) => [{
-                sizePt: size, bold: true, color, lineSpacing: 1, align: 'ctr',
-                runs: unit === ''
-                    ? [{ text: value, sizePt: size, bold: true, color }]
-                    : [
-                        { text: value, sizePt: size, bold: true, color },
-                        { text: unit, sizePt: Math.max(12, Math.round(size * 0.42)), bold: false, color: pal.muted },
-                    ],
-            }],
-            cmToEmu(grid.cardW - pad * 2),
-            cmToEmu(valueH),
-            [54, 48, 42, 36, 30, 26, 22, 18],
-        );
+        const fit = fitRole(ctx, 'kpiValue', (size) => [{
+            sizePt: size, bold: true, color, lineSpacing: 1, align: 'ctr',
+            runs: unit === ''
+                ? [{ text: value, sizePt: size, bold: true, color }]
+                : [
+                    { text: value, sizePt: size, bold: true, color },
+                    { text: unit, sizePt: Math.max(12, Math.round(size * 0.42)), bold: false, color: pal.muted },
+                ],
+        }], cmToEmu(grid.cardW - pad * 2), cmToEmu(valueH), [54, 48, 42, 36, 30, 26, 22, 18]);
         if (fit.sizePt < 24) {
             ctx.notes.push(`第 ${ctx.page} 页 kpi 第 ${index + 1} 个数字「${value}」过长，已压到 ${fit.sizePt}pt`);
         }
@@ -3235,7 +3371,9 @@ function renderKpi(sink, ctx, data) {
             paras: fit.paras,
         });
         const label = asString(item.label);
-        const labelFit = fitTitle(label, cmToEmu(grid.cardW - pad * 2), cmToEmu(0.8), [14, 13, 12, 11]);
+        const labelFit = fitRole(ctx, 'kpiLabel', (size) => [
+            { text: label, sizePt: size, color: pal.muted, align: 'ctr', lineSpacing: 1.2 },
+        ], cmToEmu(grid.cardW - pad * 2), cmToEmu(0.8), [14, 13, 12, 11]);
         addText(sink, ctx, {
             x: cmToEmu(x + pad), y: cmToEmu(y + grid.cardH - pad - 0.8), w: cmToEmu(grid.cardW - pad * 2),
             h: cmToEmu(0.8), anchor: 'ctr', name: `${name} Label`, autofit: false,
@@ -3254,7 +3392,7 @@ function renderKpi(sink, ctx, data) {
 function renderImageText(sink, ctx, data) {
     const { pal } = ctx;
     const box = contentBox(ctx);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const image = data.image !== null && typeof data.image === 'object' ? data.image : {};
     const path = asString(image.path ?? data.path);
     const rawSide = asString(data.side, 'left').trim().toLowerCase();
@@ -3319,25 +3457,17 @@ function renderImageText(sink, ctx, data) {
             lineSpacing: 1.32,
             spaceBeforePt: index === 0 ? 0 : 8,
         }));
-        const fitted = fitParas(parasOf, cmToEmu(innerW), cmToEmu(innerH), [15, 14, 13, 12, 11, 10.5]);
+        const fitted = fitRole(ctx, 'imageTextBody', parasOf, cmToEmu(innerW), cmToEmu(innerH),
+            [15, 14, 13, 12, 11, 10.5]);
         paras = fitted.paras;
         sizePt = fitted.sizePt;
-        if (!fitted.fits) {
-            ctx.notes.push(`第 ${ctx.page} 页 imageText 的要点放不下，已压到最小 ${fitted.sizePt}pt，建议减少条目`);
-        }
     } else {
         const text = asString(data.text);
-        const fitted = fitParas(
-            (size) => [{ text, sizePt: size, color: pal.text, lineSpacing: 1.38, align: 'l' }],
-            cmToEmu(innerW),
-            cmToEmu(innerH),
-            [15, 14, 13, 12, 11, 10.5],
-        );
+        const fitted = fitRole(ctx, 'imageTextPara', (size) => [
+            { text, sizePt: size, color: pal.text, lineSpacing: 1.38, align: 'l' },
+        ], cmToEmu(innerW), cmToEmu(innerH), [15, 14, 13, 12, 11, 10.5]);
         paras = fitted.paras;
         sizePt = fitted.sizePt;
-        if (text !== '' && !fitted.fits) {
-            ctx.notes.push(`第 ${ctx.page} 页 imageText 的文字放不下，已压到最小 ${fitted.sizePt}pt`);
-        }
     }
     addText(sink, ctx, {
         x: cmToEmu(textX + pad), y: cmToEmu(box.y + pad), w: cmToEmu(innerW), h: cmToEmu(innerH),
@@ -3392,7 +3522,7 @@ function timelineTextNeedCm(item, blockW, pal) {
 function renderTimeline(sink, ctx, data) {
     const { pal } = ctx;
     const box = contentBox(ctx);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const items = helperItems(data.items);
     const raw = asString(data.direction, 'horizontal').trim().toLowerCase();
     let direction = 'horizontal';
@@ -3442,16 +3572,8 @@ function renderTimeline(sink, ctx, data) {
             const blockX = Math.min(Math.max(nodeX - blockW / 2, box.x), box.x + box.w - blockW);
             const blockH = Math.max(0.6, (above ? midY - 0.35 - box.y : box.y + box.h - midY - 0.35));
             const blockY = above ? box.y : midY + 0.35;
-            const fit = fitParas(
-                (size) => parasOf(item, size),
-                cmToEmu(blockW),
-                cmToEmu(blockH),
-                [12, 11, 10, 9.5, 9],
-            );
-            if (!fit.fits && !tight) {
-                ctx.notes.push(`第 ${ctx.page} 页 timeline 第 ${index + 1} 个节点文字放不下，`
-                    + `已压到最小 ${fit.sizePt}pt，建议精简该节点的正文`);
-            }
+            const fit = fitRole(ctx, 'timelineText', (size) => parasOf(item, size),
+                cmToEmu(blockW), cmToEmu(blockH), [12, 11, 10, 9.5, 9]);
             addText(sink, ctx, {
                 x: cmToEmu(blockX), y: cmToEmu(blockY), w: cmToEmu(blockW), h: cmToEmu(blockH),
                 anchor: above ? 'b' : 't', name: `Timeline Text ${index + 1}`, autofit: false,
@@ -3500,16 +3622,8 @@ function renderTimeline(sink, ctx, data) {
         bump(info.kinds, 'ellipse');
         const blockH = Math.max(0.6, slot - 0.2);
         const blockY = nodeY - blockH / 2;
-        const fit = fitParas(
-            (size) => parasOf(item, size),
-            cmToEmu(blockW),
-            cmToEmu(blockH),
-            [12, 11, 10, 9.5, 9],
-        );
-        if (!fit.fits && !tight) {
-            ctx.notes.push(`第 ${ctx.page} 页 timeline 第 ${index + 1} 个节点文字放不下，`
-                + `已压到最小 ${fit.sizePt}pt，建议精简该节点的正文`);
-        }
+        const fit = fitRole(ctx, 'timelineText', (size) => parasOf(item, size),
+            cmToEmu(blockW), cmToEmu(blockH), [12, 11, 10, 9.5, 9]);
         addText(sink, ctx, {
             x: cmToEmu(blockX), y: cmToEmu(blockY), w: cmToEmu(blockW), h: cmToEmu(blockH),
             anchor: 'ctr', name: `Timeline Text ${index + 1}`, autofit: false, paras: fit.paras,
@@ -3527,7 +3641,7 @@ function renderTimeline(sink, ctx, data) {
 function renderIconGrid(sink, ctx, data) {
     const { pal } = ctx;
     const box = contentBox(ctx);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const items = helperItems(data.items);
     const columns = helperColumns(data.columns, 3, ctx, [1, 2, 3, 4, 5, 6]);
     // 间隙先钳一次：gapCm 没有上限时（既有边界，分栏让窄版心更容易命中）格宽会被压到 0，
@@ -3590,7 +3704,9 @@ function renderIconGrid(sink, ctx, data) {
         }
         const labelY = y + 0.3 + iconSize + 0.18;
         const label = asString(item.label ?? item.title);
-        const labelFit = fitTitle(label, cmToEmu(cellW - 0.3), cmToEmu(labelH), [14, 13, 12, 11, 10]);
+        const labelFit = fitRole(ctx, 'iconLabel', (size) => [
+            { text: label, sizePt: size, bold: true, color: pal.text, align: 'ctr', lineSpacing: 1.15 },
+        ], cmToEmu(cellW - 0.3), cmToEmu(labelH), [14, 13, 12, 11, 10]);
         addText(sink, ctx, {
             x: cmToEmu(x + 0.15), y: cmToEmu(labelY), w: cmToEmu(cellW - 0.3), h: cmToEmu(labelH),
             anchor: 'ctr', name: `${name} Label`, autofit: false,
@@ -3599,15 +3715,9 @@ function renderIconGrid(sink, ctx, data) {
         const bodyY = labelY + labelH + 0.08;
         const bodyH = Math.max(0.3, y + cellH - 0.25 - bodyY);
         const body = asString(item.body);
-        const fit = fitParas(
-            (size) => [{ text: body, sizePt: size, color: pal.muted, align: 'ctr', lineSpacing: 1.3 }],
-            cmToEmu(cellW - 0.3),
-            cmToEmu(bodyH),
-            [11, 10.5, 10, 9.5, 9],
-        );
-        if (body !== '' && !fit.fits && !dense) {
-            ctx.notes.push(`第 ${ctx.page} 页 iconGrid 第 ${index + 1} 格说明放不下，已压到最小 ${fit.sizePt}pt`);
-        }
+        const fit = fitRole(ctx, 'iconBody', (size) => [
+            { text: body, sizePt: size, color: pal.muted, align: 'ctr', lineSpacing: 1.3 },
+        ], cmToEmu(cellW - 0.3), cmToEmu(bodyH), [11, 10.5, 10, 9.5, 9]);
         addText(sink, ctx, {
             x: cmToEmu(x + 0.15), y: cmToEmu(bodyY), w: cmToEmu(cellW - 0.3), h: cmToEmu(bodyH),
             anchor: 't', name: `${name} Body`, autofit: false,
@@ -3625,7 +3735,7 @@ function renderIconGrid(sink, ctx, data) {
 function renderAgenda(sink, ctx, data) {
     const { pal } = ctx;
     const box = contentBox(ctx);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const items = helperItems(data.items).map((item) => ({
         text: asString(item.text ?? item.title),
         runs: asArray(item.runs),
@@ -3709,8 +3819,7 @@ function renderAgenda(sink, ctx, data) {
         const textH = Math.max(0.4, rowH - (item.desc === '' ? 0.32 : 0.26));
         const color = active ? onColorText(accent) : pal.text;
         const descColor = active ? onColorText(accent) : pal.muted;
-        const fit = fitParas(
-            (size) => {
+        const fit = fitRole(ctx, 'agendaItem', (size) => {
                 const paras = [{
                     text: item.text, runs: item.runs, sizePt: size, bold: true,
                     color, lineSpacing: 1.12,
@@ -3743,7 +3852,7 @@ function renderAgenda(sink, ctx, data) {
 function renderGallery(sink, ctx, data) {
     const { pal } = ctx;
     const box = contentBox(ctx);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const items = asArray(data.items).map((entry) => (
         entry !== null && typeof entry === 'object' ? entry : { path: asString(entry) }
     ));
@@ -3856,7 +3965,7 @@ function renderGallery(sink, ctx, data) {
 function renderRoadmap(sink, ctx, data) {
     const { pal } = ctx;
     const box = contentBox(ctx);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const badProgress = [];
     const phases = asArray(data.phases).map((entry, index) => {
         const phase = entry !== null && typeof entry === 'object' ? entry : { label: asString(entry) };
@@ -3924,7 +4033,9 @@ function renderRoadmap(sink, ctx, data) {
         });
         info.shapes += 1;
         bump(info.kinds, 'ellipse');
-        const labelFit = fitTitle(phase.label, cmToEmu(Math.max(1, cellW - 1.6)), cmToEmu(0.9), [19, 17, 16, 15, 14, 13]);
+        const labelFit = fitRole(ctx, 'roadmapLabel', (size) => [
+            { text: phase.label, sizePt: size, bold: true, color: pal.text, lineSpacing: 1.1 },
+        ], cmToEmu(Math.max(1, cellW - 1.6)), cmToEmu(0.9), [19, 17, 16, 15, 14, 13]);
         addText(sink, ctx, {
             x: cmToEmu(x + 1.16), y: cmToEmu(y + 0.58), w: cmToEmu(Math.max(1, cellW - 1.44)), h: cmToEmu(0.9),
             anchor: 'ctr', name: `${name} Label`, autofit: false,
@@ -3935,16 +4046,11 @@ function renderRoadmap(sink, ctx, data) {
         const bodyH = Math.max(0.4, y + cellH - 0.32 - progressH - bodyY);
         const bullets = phase.items;
         if (bullets.length > 0) {
-            const fit = fitParas(
-                (size) => bullets.map((text) => ({
-                    text, sizePt: size, color: pal.muted, lineSpacing: 1.28,
-                    marL: cmToEmu(0.38), indent: -cmToEmu(0.38),
-                    bullet: '•', bulletColor: accent, spaceBeforePt: 3,
-                })),
-                cmToEmu(Math.max(1, cellW - 0.72)),
-                cmToEmu(bodyH),
-                [13, 12, 11, 10.5, 10, 9.5, 9],
-            );
+            const fit = fitRole(ctx, 'roadmapItems', (size) => bullets.map((text) => ({
+                text, sizePt: size, color: pal.muted, lineSpacing: 1.28,
+                marL: cmToEmu(0.38), indent: -cmToEmu(0.38),
+                bullet: '•', bulletColor: accent, spaceBeforePt: 3,
+            })), cmToEmu(Math.max(1, cellW - 0.72)), cmToEmu(bodyH), [13, 12, 11, 10.5, 10, 9.5, 9]);
             if (!fit.fits) overflowed += 1;
             addText(sink, ctx, {
                 x: cmToEmu(x + 0.34), y: cmToEmu(bodyY), w: cmToEmu(Math.max(1, cellW - 0.72)), h: cmToEmu(bodyH),
@@ -4001,7 +4107,7 @@ function renderRoadmap(sink, ctx, data) {
 function renderMatrix(sink, ctx, data) {
     const { pal } = ctx;
     const box = contentBox(ctx);
-    addContentChrome(sink, ctx, data.title);
+    addContentChrome(sink, ctx, data.title, pageChrome(data));
     const axisOf = (raw, fallback) => {
         const value = raw !== null && typeof raw === 'object' ? raw : {};
         return { low: asString(value.low, fallback[0]), high: asString(value.high, fallback[1]) };
@@ -5075,7 +5181,7 @@ function contentTypesXml(parts) {
 // 编译：内容模型 → OOXML 包
 // ───────────────────────────────────────────────────────────────────────────
 
-function compile(state) {
+function compile(state, typography, fileMemo) {
     const theme = state.theme;
     const pal = makePalette(theme);
     const size = SIZES[state.sizeId];
@@ -5107,17 +5213,45 @@ function compile(state) {
         // 原生图表部件清单（历史遗留 11-6）：渲染时按页顺序 push，
         // 第 n 个就是 ppt/charts/chartN.xml，幻灯片的 rels 目标按同一编号算。
         chartSpecs: [],
+        // 字号账本：collect 阶段记录每个角色放得下的最大字号，定稿阶段按它统一落笔
+        typography,
+        typeSizes: new Map(),
     };
 
     // 媒体部件按「绝对路径」去重：同一张图在几页里复用同一个 imageN
     const media = new Map();
     const mediaParts = [];
-    const takeMedia = (filePath) => {
+    // 两遍编译（量字号 → 定稿）会各读一次图片；fileMemo 让第二遍直接复用第一遍的字节，
+    // 相册页/满页背景不再把同一张大图读两遍。缓存只在这一次 render 内有效，不跨 save()。
+    const readImageBytes = (filePath) => {
         const absolute = state.env.resolve(filePath);
+        if (fileMemo === undefined) {
+            try {
+                return { absolute, buffer: Buffer.from(state.env.readFile(filePath)) };
+            } catch {
+                return { absolute, failed: true };
+            }
+        }
+        if (!fileMemo.has(absolute)) {
+            let value;
+            try {
+                value = { buffer: Buffer.from(state.env.readFile(filePath)) };
+            } catch {
+                value = { failed: true };
+            }
+            fileMemo.set(absolute, value);
+        }
+        return { absolute, ...fileMemo.get(absolute) };
+    };
+    const takeMedia = (filePath) => {
+        const read = readImageBytes(filePath);
+        const absolute = read.absolute;
         if (media.has(absolute)) return media.get(absolute);
         let entry;
-        try {
-            const buffer = Buffer.from(state.env.readFile(filePath));
+        if (read.failed === true) {
+            entry = { missing: true, path: asString(filePath) };
+        } else {
+            const buffer = read.buffer;
             const info = imageInfo(buffer);
             if (info === undefined) {
                 // 文件在、但不是 PNG/JPEG/GIF：交给版式画占位框，报告里说清是「格式不支持」
@@ -5135,8 +5269,6 @@ function compile(state) {
                 };
                 mediaParts.push(entry);
             }
-        } catch {
-            entry = { missing: true, path: asString(filePath) };
         }
         media.set(absolute, entry);
         return entry;
@@ -5221,6 +5353,12 @@ function compile(state) {
         built.push(report);
         collectWarnings(report, ctx, warn);
     });
+
+    // 量字号那一遍到此为止：不需要包体、stats，也不要任何 warning——
+    // 它量出来的「压到最小 9pt」在定稿阶段会被统一字号取代，提前报反而误导。
+    if (typography !== undefined && typography.collect === true) {
+        return { collect: true, typeSizes: ctx.typeSizes, bytes: null, stats: null, outline: [], warnings: [] };
+    }
 
     const notes = built.filter((item) => item.notes !== '');
     // notesMaster 的关系挂在所有 slide 关系之后，id 顺延，避免打乱 p:sldIdLst 里已有的 rId
@@ -5666,7 +5804,10 @@ export const meta = {
             '  deck.images(items, {title, columns, gapCm, fit})   items: [{path, caption, source}]',
             '  deck.chart({type, title, categories, series:[{name, values}]})  原生图表页（bar/column/line/pie/area/scatter）',
             '  ── 版式助手（各新起一页，之后可继续叠元素级助手）──',
-            '  deck.cards({title, items, columns, cardFill, cardLine, radius, gapCm, numbered, iconSizeCm, shadow})',
+            '  deck.cards({title, items, columns, variant, fill, cardFill, cardLine, radius, gapCm, numbered, iconSizeCm, shadow})',
+            '    columns 可给 \'auto\'（按条数选列）；variant:\'bento\' 走错落网格（默认 3 列，item 可带 span/rows 跨列跨行）',
+            '    所有内容页认 chrome: band（默认）| plain | accent | inverse，与 titleAlign: \'ctr\'（标题居中）',
+            '    同一角色全篇一个字号（两遍编译定稿）；某处内容太多放不下时该处退档，并在 warnings 说明',
             '  deck.steps({title, items, direction, numbered, arrows, gapCm, fill, line})',
             '  deck.compare({title, left, right, divider, gapCm, cardFill, cardLine})',
             '  deck.kpi({title, items, columns, gapCm, cardFill, cardLine, shadow})   items: [{value,label,unit,color}]',
@@ -5704,6 +5845,7 @@ export const meta = {
             'read(path, env) → report：stats（slides/layouts/shapes/tables/images/words…）、',
             '  pages[]（每页 index/layout/title/shapes/images/words/notes…）、outline、warnings',
             '  stats.media[]：包里每个 ppt/media 部件一条',
+            '  warnings 同时含版式风险与一条语言体检（口号/黑话）；逐条看用 office.ppt.review(path)',
         ],
         revise: [
             'readSlides(path) → {ok, pages[]}：逐页每个形状 {id, kind, name, text, x, y, w, h, editable}',
@@ -5760,8 +5902,18 @@ export const meta = {
             '    可「编辑数据」的图表对象；数据以 numLit / strLit 内联在图表里，所以打开即画、不需要刷新。',
             '  deck.closing({title, subtitle, runs})',
             '  ── 版式助手（每次调用新起一页，自动叠加母版与背景；之后可继续 deck.panel/banner/shape 叠在同一页）──',
-            '  deck.cards({title, items, columns, cardFill, cardLine, radius, gapCm, numbered, iconSizeCm, shadow})',
-            '    items: [{title, body, accent, icon, runs}]；columns 默认 2（支持 1/2/3/4），其余值 warning 后回落',
+            '  所有带标题的内容页都认两个排版开关：',
+            '    chrome: \'band\'（默认浅色标题带）| \'plain\'（只一条细线）| \'accent\'（左侧竖带）| \'inverse\'（主色满带反白）',
+            '    titleAlign: \'ctr\' 标题居中（默认左对齐）—— 骨架只换标题区，版心与正文位置不动',
+            '  字号：compile 先空跑一遍量出每个角色放得下的最小字号，定稿时同角色全篇统一取这个字号；',
+            '    某一页内容多到统一字号放不下时，只有该处退档，warnings 会给出需要的/可用的高度与建议（删减或分页）',
+            '  deck.cards({title, items, columns, variant, fill, cardFill, cardLine, radius, gapCm, numbered, iconSizeCm, shadow})',
+            '    items: [{title, body, accent, icon, runs, span, rows}]；columns 默认 2（支持 1/2/3/4），其余值 warning 后回落',
+            '    columns:\'auto\' 按条数选列（1~2 条 n 列、3 条 3 列、4 条 2 列、5~6 条 3 列、更多 4 列）',
+            '    variant:\'bento\' 错落网格：默认 3 列；item 的 span（跨 1..columns 列）/rows（跨 1..3 行）由你点，',
+            '      都不给且 items>=3 时首卡自动占 2×2；行高按整块均分铺满，行高不足 1.8cm 进 warnings',
+            '    默认网格的 columns/fill 行为与坐标不变；bento 只换排布，卡片画法与 accent 轮转相同',
+            '    fill:true 让卡片铺满整个版心（内容少时不再按内容收高、上下留白）；默认 false 仍按内容收高并垂直居中',
             '    runs 是卡片正文的段内混排（body 为空时用它）；body 与 runs 都为空则只画标题',
             '    每张卡 = 圆角矩形（细边框，shadow:true 加阴影）+ 可选 icon（deck.icon 字形）或 numbered 序号圆 + 标题 + 正文',
             '    cardFill 默认取主题 surface；素色主题的 surface 是 FFFFFF（= 不填充），此时回落 F8FAFC，卡片才不会透明',
@@ -5926,6 +6078,11 @@ export const meta = {
             '    move:   { x, y } 绝对定位，或 { dx, dy } 相对移动（厘米，原点页面左上角）',
             '    resize: { w, h } 或 { dw, dh }（厘米）',
             '    fit:    true                按当前字号与文本框宽度重算高度，让框贴合内容',
+            "    align:  'left'|'right'|'center'|'top'|'middle'|'bottom'   整组对齐",
+            '      组 = 根形状 + 同名前缀子形状（Card 1 + Card 1 Title/Body），整组平移、组内相对位置不变',
+            "      默认对齐到页边距 1.27cm 的内容框；marginCm 改边距，to: 'page' 对齐页边，to: 形状名/数组 对齐到另一组",
+            "    distribute: 'horizontal'|'vertical'   整组等间距；gapCm 固定间距，不给则首尾不动、中间等分",
+            '    align/distribute 只动位置，不能和 setText/style/move 写在同一 op',
             '',
             '  行为约定：',
             '  - 一条 op 失败只进 skipped（带原因），不影响同一批里的其它 op；',
@@ -5944,6 +6101,20 @@ export const meta = {
             '    ]);',
             '  不适用的场景：增删整页、换版式、改表格结构 —— 那些请重新生成或直接用 PowerPoint。',
         ],
+        // 只读审阅：生成后先看「哪句像 AI、哪块会压字」，再决定改什么。
+        review: [
+            'review(path, {slides, language, layout, fullness, max}) → {ok, path, reviewed[], issues[], counts, hint}',
+            '  只读审阅，不改文件；language 默认 true（口号/黑话/固定句式），layout 默认 true（越页/文字溢出/重叠），',
+            '  fullness 默认 true（文字页太空、卡片/图标内容偏薄）',
+            '  issues[]: {page, shape(id 或 null), name, kind: language|layout|fullness, code, severity, text, message, suggestion, fix?}',
+            '    fix 可直接抄进 revise：越页给 move，文字溢出给 fit:true；language 条目给的是改法，不自动替换文字',
+            '  code：L1 口号/提示语、L5 元话语起手、L4 提示语冒号、L3 对举、L2 黑话、L6 最高级；',
+            '        OFF_PAGE 越页、TEXT_OVERFLOW 文字溢出、OVERLAP 文本框重叠；',
+            '        SPARSE_PAGE 文字页偏空、THIN_HELPER 卡片/图标内容偏薄（fullness 条目 shape 为 null）',
+            '  max 默认 40；counts 里有总数与按 code 的分布，truncated 表示还有没列出的',
+            '  典型循环：review → 按 fix/建议改一批 revise → 再 review 看剩余项，不用整篇重编译',
+        ],
+
         // 图片的两个方向：抽出来看（images）与插进去（insertImages）。
         // 生成侧的 deck.image 只能落在「这一趟正在造的页」上（第五十二轮起还能落在刚写过的
         // 版式页上，见新-6），改一份**别人给的**稿子要插图只能靠这两条。
@@ -6013,6 +6184,13 @@ export const api = {
         return async (path, ops) => {
             impl ??= await import('./ppt-revise.js');
             return impl.revise(path, ops, env);
+        };
+    },
+    review: (env) => {
+        let impl;
+        return async (path, options) => {
+            impl ??= await import('./ppt-revise.js');
+            return impl.review(path, options, env);
         };
     },
     images: (env, extra) => (path, options) => images(path, options, env, extra),
@@ -6165,7 +6343,11 @@ function makeDeck(spec, env) {
     const lastSlide = () => state.slides[state.slides.length - 1];
     const compileOnce = () => {
         if (dirty || cache === null) {
-            cache = compile(state);
+            // 两遍：先只量（记录每个角色的字号），再用全篇统一字号定稿。
+            // 图片字节在两遍之间复用（fileMemo），代价只有排版本身算两次。
+            const fileMemo = new Map();
+            const probe = compile(state, { collect: true }, fileMemo);
+            cache = compile(state, { sizes: probe.typeSizes }, fileMemo);
             dirty = false;
         }
         return cache;
@@ -6438,8 +6620,12 @@ function makeDeck(spec, env) {
             const input2 = data ?? {};
             return pushHelper('cards', {
                 title: asString(input2.title),
+                chrome: input2.chrome,
+                titleAlign: input2.titleAlign,
                 items: helperItems(input2.items),
+                variant: input2.variant,
                 columns: input2.columns,
+                fill: input2.fill === true,
                 cardFill: input2.cardFill,
                 cardLine: input2.cardLine,
                 radius: input2.radius,
@@ -6454,6 +6640,8 @@ function makeDeck(spec, env) {
             const input2 = data ?? {};
             return pushHelper('steps', {
                 title: asString(input2.title),
+                chrome: input2.chrome,
+                titleAlign: input2.titleAlign,
                 items: helperItems(input2.items),
                 direction: input2.direction === undefined ? 'horizontal' : asString(input2.direction),
                 numbered: input2.numbered,
@@ -6468,6 +6656,8 @@ function makeDeck(spec, env) {
             const input2 = data ?? {};
             return pushHelper('compare', {
                 title: asString(input2.title),
+                chrome: input2.chrome,
+                titleAlign: input2.titleAlign,
                 left: input2.left,
                 right: input2.right,
                 divider: input2.divider,
@@ -6481,6 +6671,8 @@ function makeDeck(spec, env) {
             const input2 = data ?? {};
             return pushHelper('kpi', {
                 title: asString(input2.title),
+                chrome: input2.chrome,
+                titleAlign: input2.titleAlign,
                 items: helperItems(input2.items),
                 columns: input2.columns,
                 gapCm: input2.gapCm,
@@ -6500,6 +6692,8 @@ function makeDeck(spec, env) {
             }
             return pushHelper('imageText', {
                 title: asString(input2.title),
+                chrome: input2.chrome,
+                titleAlign: input2.titleAlign,
                 image: {
                     path,
                     fit: asString(image.fit, ''),
@@ -6518,6 +6712,8 @@ function makeDeck(spec, env) {
             const input2 = data ?? {};
             return pushHelper('timeline', {
                 title: asString(input2.title),
+                chrome: input2.chrome,
+                titleAlign: input2.titleAlign,
                 items: helperItems(input2.items),
                 direction: input2.direction === undefined ? 'horizontal' : asString(input2.direction),
                 gapCm: input2.gapCm,
@@ -6528,6 +6724,8 @@ function makeDeck(spec, env) {
             const input2 = data ?? {};
             return pushHelper('iconGrid', {
                 title: asString(input2.title),
+                chrome: input2.chrome,
+                titleAlign: input2.titleAlign,
                 items: helperItems(input2.items),
                 columns: input2.columns,
                 gapCm: input2.gapCm,
@@ -6539,6 +6737,8 @@ function makeDeck(spec, env) {
             const input2 = data ?? {};
             return pushHelper('agenda', {
                 title: asString(input2.title),
+                chrome: input2.chrome,
+                titleAlign: input2.titleAlign,
                 items: helperItems(input2.items),
                 numbered: input2.numbered,
                 active: input2.active,
@@ -6552,6 +6752,8 @@ function makeDeck(spec, env) {
             const input2 = data ?? {};
             return pushHelper('gallery', {
                 title: asString(input2.title),
+                chrome: input2.chrome,
+                titleAlign: input2.titleAlign,
                 items: asArray(input2.items).map((item) => (
                     item !== null && typeof item === 'object'
                         ? { ...item }
@@ -6570,6 +6772,8 @@ function makeDeck(spec, env) {
             const input2 = data ?? {};
             return pushHelper('roadmap', {
                 title: asString(input2.title),
+                chrome: input2.chrome,
+                titleAlign: input2.titleAlign,
                 phases: asArray(input2.phases).map((phase) => (
                     phase !== null && typeof phase === 'object' ? { ...phase } : { label: asString(phase) }
                 )),
@@ -6583,6 +6787,8 @@ function makeDeck(spec, env) {
             const input2 = data ?? {};
             return pushHelper('matrix', {
                 title: asString(input2.title),
+                chrome: input2.chrome,
+                titleAlign: input2.titleAlign,
                 xAxis: input2.xAxis,
                 yAxis: input2.yAxis,
                 items: helperItems(input2.items),
@@ -6913,6 +7119,35 @@ function parseSlide(root) {
     };
 }
 
+/** 只抽每页标题与正文，给编辑反馈用；不返回逐页 stats，避免为了 diff 重跑整套 read。 */
+export function textOfBuffer(buffer) {
+    const files = unzip(buffer);
+    const decoder = new TextDecoder('utf-8');
+    const presentation = decodePart(decoder, files, 'ppt/presentation.xml');
+    if (presentation === undefined) return '';
+    const presRoot = parseXml(presentation).children[0];
+    const presRels = parseRels(decodePart(decoder, files, 'ppt/_rels/presentation.xml.rels'));
+    const slideIdList = descendants(presRoot, 'p:sldIdLst')[0];
+    const slideRefs = slideIdList === undefined ? [] : xmlChildren(slideIdList, 'p:sldId');
+    const ordered = slideRefs.length > 0
+        ? slideRefs.map((node) => presRels.get(node.attrs['r:id'])?.target)
+        : [...files.keys()].filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name)).sort(
+            (a, b) => Number.parseInt(a.replace(/\D+/g, ''), 10) - Number.parseInt(b.replace(/\D+/g, ''), 10),
+        );
+    const pages = [];
+    ordered.forEach((target, index) => {
+        const partName = resolveTarget('ppt/presentation.xml', target) ?? `ppt/slides/slide${index + 1}.xml`;
+        const xml = decodePart(decoder, files, partName);
+        if (xml === undefined) return;
+        const parsed = parseSlide(parseXml(xml).children[0]);
+        const pageText = [parsed.title, ...parsed.textShapes.filter((shape) => shape.name !== 'Title').map((shape) => shape.text)]
+            .map((text) => String(text ?? '').trim())
+            .filter((text) => text !== '');
+        if (pageText.length > 0) pages.push(pageText.join('\n'));
+    });
+    return pages.join('\n\n');
+}
+
 /**
  * 读已有文件，返回报告。
  * 版式类型优先看 layout 的中文名，其次看 layout 的 type，最后按内容猜 ——
@@ -6938,6 +7173,7 @@ export function read(path, env, options = {}) {
     const slideRefs = slideIdList === undefined ? [] : xmlChildren(slideIdList, 'p:sldId');
     const warnings = [];
     const pages = [];
+    const languageNotes = [];
     const layoutCount = {};
     for (const key of [...LAYOUT_KEYS, 'shape', ...HELPER_KINDS]) layoutCount[key] = 0;
     let totalShapes = 0;
@@ -7106,6 +7342,15 @@ export function read(path, env, options = {}) {
             helperCount: parsed.helperCount,
         };
         pages.push(page);
+        // 语言体检（第一百三十一轮）：只在标题与正文里挑「口号/提示语」这类高置信命中，
+        // 每页最多 2 条；逐页告警会变成噪音，所以循环结束后合成一条。
+        if (options.language !== false) {
+            const bodyTexts = parsed.textShapes
+                .filter((item) => item.name !== 'Title')
+                .map((item) => item.text);
+            const notes = topSlideLanguageIssues(parsed.title, bodyTexts, 2);
+            if (notes.length > 0) languageNotes.push({ page: page.index, notes });
+        }
         if (page.layout === 'bullets' && page.textBoxes > 1) {
             const box = parsed.textShapes.find((item) => item.name.startsWith('Bullets'));
             const count = box?.paragraphs?.length ?? 0;
@@ -7138,6 +7383,16 @@ export function read(path, env, options = {}) {
             warnings.push(`第 ${page.index} 页没有标题文本`);
         }
     });
+
+    if (languageNotes.length > 0) {
+        const shown = languageNotes.slice(0, 4).map(({ page, notes }) => 'P' + page + ' '
+            + notes.map((note) => '「' + note.text + '」'
+                + (note.where === 'title' ? '（标题）' : '') + note.label).join('、'));
+        warnings.push('语言体检：' + shown.join('；')
+            + (languageNotes.length > 4 ? ' 等 ' + languageNotes.length + ' 页' : '')
+            + '。这些是在讲「怎么记」或空泛名词，不是在讲内容；标题改成结论句（对象 + 数字/变化 + 所以怎样），'
+            + '逐条看用 office.ppt.review(path) 拿 shape id 与改法。');
+    }
 
     // 封面 / 章节页 / 结束页后面紧跟的自由绘制页：这三类版式是整页构图、不开放画布，
     // 接在它们后面的 shape/panel/banner 只会另起一页。这条规则最容易被误解
@@ -7192,6 +7447,17 @@ export function read(path, env, options = {}) {
     });
     const unique = [...new Set(warnings)];
     for (const message of unique) context.warn(message);
+    const languageIssues = languageNotes.flatMap(({ page, notes }) => notes.map((note) => ({ page, ...note })));
+    const language = languageIssues.length === 0 ? null : {
+        format: 'pptx',
+        issues: languageIssues,
+        counts: {
+            pages: languageNotes.length,
+            issues: languageIssues.length,
+            high: languageIssues.filter((issue) => issue.severity === 'high').length,
+            medium: languageIssues.filter((issue) => issue.severity === 'medium').length,
+        },
+    };
     // 包内全部媒体部件（含没有被任何页面引用的：母版/版式里的图也算在包里），
     // 与 imageParts 是同一批条目 —— 两个数字必须一致，否则报告自相矛盾
     const media = [...files.keys()]
@@ -7245,6 +7511,7 @@ export function read(path, env, options = {}) {
         },
         pages,
         outline,
+        language,
         warnings: unique,
     };
 }

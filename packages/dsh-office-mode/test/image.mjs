@@ -27,6 +27,7 @@ import { deflateSync } from 'node:zlib';
 import { createEnv } from '../src/engine/kit.js';
 import { unzipText, zip } from '../src/engine/zip.js';
 import { imageChannels, imageExtract, imageFetch, imageFromPage, imageInfo, imageSearch, pageImageCandidates, sniffImageBytes, stripHtml } from '../src/image-source.js';
+import { sniffUnsupportedImage } from '../src/image-bytes.js';
 import { installProxy } from '../src/web-proxy.js';
 import { resolveConfig } from '../src/config.js';
 import { executeRun } from '../src/run.js';
@@ -71,6 +72,46 @@ function pngBytes(width = 1, height = 1) {
         chunk('IEND', Buffer.alloc(0)),
     ]);
 }
+// ── AVIF / HEIC 最小样本：纯字节的 ISO BMFF（ftyp + meta/iprp/ipco/ispe） ──
+function boxOf(type, payload) {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(8 + payload.length, 0);
+    head.write(type, 4, 'ascii');
+    return Buffer.concat([head, payload]);
+}
+
+function fullBoxOf(type, payload) {
+    return boxOf(type, Buffer.concat([Buffer.alloc(4), payload]));
+}
+
+function ispeBoxOf(width, height) {
+    const size = Buffer.alloc(8);
+    size.writeUInt32BE(width, 0);
+    size.writeUInt32BE(height, 4);
+    return fullBoxOf('ispe', size);
+}
+
+/** ftyp box：major_brand + minor_version(0) + compatible_brands。 */
+function ftypBoxOf(major, brands = [major]) {
+    return boxOf('ftyp', Buffer.concat([
+        Buffer.from(major, 'ascii'),
+        Buffer.alloc(4),
+        Buffer.concat(brands.map((brand) => Buffer.from(brand, 'ascii'))),
+    ]));
+}
+
+/** brands: compatible_brands；extraSizes: 额外的 ispe（模拟缩略图属性）。 */
+function isoBmffOf(major, width, height, brands = [major], extraSizes = []) {
+    const ftyp = ftypBoxOf(major, brands);
+    const properties = Buffer.concat([
+        ...extraSizes.map(([w, h]) => ispeBoxOf(w, h)),
+        ispeBoxOf(width, height),
+    ]);
+    return Buffer.concat([ftyp, fullBoxOf('meta', boxOf('iprp', boxOf('ipco', properties)))]);
+}
+
+const AVIF = isoBmffOf('avif', 640, 480, ['avif', 'mif1', 'miaf']);
+
 const PNG = pngBytes(4, 3);
 /** 一张真 PNG 落在工作目录里：脚本里没法构造字节，所以由测试先写好。 */
 writeFileSync(join(root, 'pic.png'), PNG);
@@ -403,6 +444,41 @@ await check('sniffImageBytes / stripHtml：单元级边界', async () => {
     return '4 种输入';
 });
 
+await check('sniffImageBytes：AVIF 认品牌与 ispe 尺寸；HEIC 明确拒绝', async () => {
+    const sniffed = sniffImageBytes(AVIF);
+    assert.equal(sniffed.mime, 'image/avif');
+    assert.equal(sniffed.ext, 'avif');
+    assert.equal(sniffed.width, 640);
+    assert.equal(sniffed.height, 480);
+
+    // 主品牌是 mif1、compatible_brands 里有 avif 也算（真实 AVIF 常见这种组合）。
+    assert.equal(sniffImageBytes(isoBmffOf('mif1', 32, 24, ['mif1', 'avif'])).mime, 'image/avif');
+    // 动画 AVIF 的主品牌是 avis，对外仍是 image/avif。
+    assert.equal(sniffImageBytes(isoBmffOf('avis', 16, 16, ['avis', 'avif'])).mime, 'image/avif');
+    // 有多个 ispe（缩略图属性）时取面积最大的，避免把缩略图尺寸当原图尺寸。
+    const multi = sniffImageBytes(isoBmffOf('avif', 640, 480, ['avif'], [[64, 48]]));
+    assert.equal(multi.width, 640);
+    assert.equal(multi.height, 480);
+    // 只有 ftyp、没有 meta/ispe：格式认得出，尺寸如实给 null，不抛异常。
+    const bare = sniffImageBytes(ftypBoxOf('avif', ['avif', 'mif1', 'miaf']));
+    assert.equal(bare.mime, 'image/avif');
+    assert.equal(bare.width, null);
+    assert.equal(bare.height, null);
+
+    // HEIC/HEIF 不进嗅探结果（否则只判 undefined 的调用方会把它当可用图片）。
+    const heic = isoBmffOf('heic', 640, 480, ['mif1', 'heic']);
+    assert.equal(sniffImageBytes(heic), undefined);
+    const refused = sniffUnsupportedImage(heic);
+    assert.equal(refused.mime, 'image/heic');
+    assert.equal(refused.ext, 'heic');
+    assert.match(refused.reason, /Pillow/);
+    assert.match(refused.reason, /浏览器/);
+    assert.equal(sniffUnsupportedImage(isoBmffOf('mif1', 640, 480, ['mif1', 'heif'])).ext, 'heif');
+    assert.equal(sniffUnsupportedImage(AVIF), undefined, 'AVIF 是支持的，不在拒绝名单里');
+    assert.equal(sniffUnsupportedImage(PNG), undefined);
+    return 'AVIF 宽高 / 裸 ftyp / HEIC 拒绝';
+});
+
 // ── 3. 经 office_run：署名真的写进产物 ──────────────────────────────────────
 
 const runScript = (script, extra = {}) => executeRun({ script, purpose: '配图测试' }, { agent: { session: { header: { cwd: root } } } }, resolveConfig(extra));
@@ -583,7 +659,7 @@ await check('office_help：image 话题在（默认层给签名，全文层给�
     assert.match(full.text, /source: img\.credit/);
     assert.match(full.text, /维基共享资源/);
     const index = await buildHelp('');
-    assert.match(index.text, /image：配图（office\.image）/);
+    assert.match(index.text, /image：配图：元信息/);
     return '默认层 + 全文层 + 索引';
 });
 

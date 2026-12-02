@@ -119,6 +119,10 @@ test('配置与模型目录：默认关闭、clamp、缺文件报清楚', () => 
     assert.equal(cfg.startupTimeoutMs, 5_000);
     assert.equal(cfg.maxLength, 512);
     assert.equal(cfg.threads, 16);
+    assert.equal(cfg.backend, 'auto', '没填后端时默认 auto');
+    assert.equal(normalizeLocalEmbeddingConfig({ backend: 'numpy' }).backend, 'numpy');
+    assert.equal(normalizeLocalEmbeddingConfig({ backend: 'torch' }).backend, 'torch');
+    assert.equal(normalizeLocalEmbeddingConfig({ backend: 'banana' }).backend, 'auto', '坏值落回 auto');
     assert.equal(defaultLocalModelDir('C:/kb/'), 'C:/kb/models/bge-small-zh-v1.5');
     assert.equal(checkModelDir('').ok, false);
     const missing = checkModelDir('/x', { existsSync: (p) => p !== '/x/config.json', statSync: () => ({ isDirectory: () => true }) });
@@ -141,7 +145,7 @@ test('并发只启动一次，成功后复用；参数含模型、空闲与线�
     const p2 = manager.ensure({ config: CONFIG, kbDir: '/kb' });
     await tick();
     assert.equal(spawner.calls.length, 1, '并发两次也只能起一个进程');
-    spawner.children[0].ready();
+    spawner.children[0].ready({ backend: 'numpy' });
     const [a, b] = await Promise.all([p1, p2]);
     assert.equal(a.ok, true);
     assert.equal(a.baseURL, 'http://127.0.0.1:51234/v1');
@@ -153,7 +157,9 @@ test('并发只启动一次，成功后复用；参数含模型、空闲与线�
     assert.ok(args.includes('--idle') && args.includes('5'));
     assert.ok(args.includes('--threads') && args.includes('2'));
     assert.ok(args.includes('--max-length') && args.includes('256'));
+    assert.ok(args.includes('--backend') && args.includes('auto'), '后端选择要传给 Python');
     assert.equal(manager.status().state, 'ready');
+    assert.equal(manager.status().backend, 'numpy', '就绪行里的后端要能读出来');
 
     const again = await manager.ensure({ config: CONFIG, kbDir: '/kb' });
     assert.equal(again.ok, true);

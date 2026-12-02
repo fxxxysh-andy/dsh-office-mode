@@ -163,6 +163,8 @@ function makeFakeReact() {
         store,
         isDirty: () => dirty,
         clearDirty: () => { dirty = false; },
+        /** 丢掉所有 hook 状态，模拟「面板卸载后再挂载」（模块级现场必须还在）。 */
+        resetStore: () => { store.clear(); dirty = false; occurrences = new Map(); currentComponent = null; },
         /** 标记接下来要渲染哪个组件实例（决定 hooks 的归属）。 */
         setComponent(name) {
             const seen = (occurrences.get(name) ?? 0) + 1;
@@ -286,6 +288,9 @@ function loadBundle(options = {}) {
     // 第三十五轮：设置页分组的开合状态记在 localStorage 里（拿不到就退回内存）。
     // 注入一个假的才能验「跨刷新恢复」与「坏记录不抛错」这两条。
     if (options.localStorage !== undefined) win.localStorage = options.localStorage;
+    // 上传现场的刷新恢复（第一百一十七轮）：按会话存在 sessionStorage 里，
+    // 注入一个假的才能验「刷新后还在」与「正文拿不回来就别留卡」。
+    if (options.sessionStorage !== undefined) win.sessionStorage = options.sessionStorage;
     const fake = makeFakeReact();
     const require = (name) => {
         if (name === 'react') return fake.React;
@@ -599,6 +604,7 @@ await check('不直接触碰没注入的服务：configForms 缺失时 apply 也
  */
 function makeScope(value, options = {}) {
     const writes = [];
+    const batches = [];
     const snapshot = {
         status: options.status || 'ready',
         value,
@@ -614,6 +620,7 @@ function makeScope(value, options = {}) {
         set: (field, next) => { writes.push([field, next]); return Promise.resolve(true); },
         unset: () => Promise.resolve(true),
         mutate: (ops) => {
+            batches.push(ops);
             for (const op of ops) writes.push([op.path.join('.'), op.value]);
             return Promise.resolve(options.refuse !== true);
         },
@@ -630,7 +637,7 @@ function makeScope(value, options = {}) {
             return typeof off === 'function' ? off : () => {};
         },
     };
-    return { forms, writes, snapshot };
+    return { forms, writes, batches, snapshot };
 }
 
 const SAMPLE_VALUE = {
@@ -639,7 +646,6 @@ const SAMPLE_VALUE = {
         office_run: false,
         office_memory: true,
         office_search_dispatch: true,
-        office_parse_findings: true,
     },
     memory: {
         enabled: true,
@@ -663,7 +669,7 @@ const SAMPLE_VALUE = {
             mode: 'auto', baseURL: '', model: '', apiKeyEnv: '', dimensions: 0, batchSize: 16, timeoutMs: 15000,
             local: {
                 enabled: false, command: '', modelDir: '', idleTimeoutMs: 120000,
-                maxRssMb: 600, startupTimeoutMs: 60000, maxLength: 256, threads: 2,
+                maxRssMb: 600, startupTimeoutMs: 180000, maxLength: 256, threads: 2,
             },
         },
         selector: {
@@ -901,6 +907,31 @@ await check('默认开启的工具显示为勾选', () => {
     assert.equal(toggle.props.checked, true);
 });
 
+await check('工具「全部打开 / 全部关闭」一次 setMany 写完，不逐条并发', () => {
+    const scope = makeScope(SAMPLE_VALUE);
+    const { mod, ctx, registrations } = loadBundle({ forms: scope.forms });
+    mod.apply(ctx);
+    const tree = render(officeReg(registrations));
+    const button = walk(tree).find((node) => node.type === 'button' && textsOf(node).join('') === '全部打开');
+    assert.ok(button, '应渲染「全部打开」按钮');
+    button.props.onClick();
+    assert.equal(scope.batches.length, 1, '八个开关要合成一次 mutate');
+    assert.equal(scope.batches[0].length, 8);
+    assert.deepEqual(scope.batches[0][0], { op: 'set', path: ['tools', 'office_help'], value: true });
+    assert.equal(scope.writes.length, 8, 'mutate 的条目也记进 writes，方便别的断言');
+
+    const scope2 = makeScope(SAMPLE_VALUE);
+    const second = loadBundle({ forms: scope2.forms });
+    second.mod.apply(second.ctx);
+    const tree2 = render(officeReg(second.registrations));
+    const off = walk(tree2).find((node) => node.type === 'button' && textsOf(node).join('') === '全部关闭');
+    assert.ok(off, '应渲染「全部关闭」按钮');
+    off.props.onClick();
+    assert.equal(scope2.batches.length, 1);
+    assert.deepEqual(scope2.batches[0][0], { op: 'set', path: ['tools', 'office_help'], value: false });
+    return '一次 mutate 写八个开关，提示语等回执';
+});
+
 await check('并发数用数字输入，并在提交时写回 search.maxParallel', () => {
     const scope = makeScope(SAMPLE_VALUE);
     const { mod, ctx, registrations } = loadBundle({ forms: scope.forms });
@@ -914,6 +945,55 @@ await check('并发数用数字输入，并在提交时写回 search.maxParallel
     assert.equal(String(input.props.value), '4', '数字输入的值（草稿是字符串）');
     assert.equal(input.props.min, 1);
     assert.equal(input.props.max, 8);
+});
+
+await check('结果目录 / 缓存目录 / 记忆目录都能清空，空串写回 = 回落默认', () => {
+    // 三个路径在 config.js 里都把空串当「用默认」；界面拒绝空串就等于
+    // 用户一旦填过自定义目录，再也没法回到默认。
+    const cases = [
+        ['search', '结果目录', 'search.outputDir'],
+        ['docs', '缓存目录', 'documents.cacheDir'],
+        ['memory', '记忆目录', 'memory.dir'],
+    ];
+    for (const [tab, label, path] of cases) {
+        const scope = makeScope(SAMPLE_VALUE);
+        const { mod, ctx, registrations } = loadBundle({ forms: scope.forms });
+        mod.apply(ctx);
+        const tree = renderOfficeTab(registrations, tab);
+        const input = controlOf(findByLabel(tree, label));
+        assert.ok(input, `${tab} 页应渲染「${label}」`);
+        input.props.onBlur(eventOf({ value: '   ' }));
+        assert.deepEqual(scope.writes[scope.writes.length - 1], [path, ''], `${path} 应接受空串`);
+    }
+    return '三个路径清空后都写回空串';
+});
+
+await check('通道 Key 只写不读：密码框空起步、空输入不写、提交后清空', () => {
+    const scope = makeScope(SAMPLE_VALUE);
+    const { mod, ctx, registrations } = loadBundle({ forms: scope.forms });
+    mod.apply(ctx);
+    const tree = renderOfficeTab(registrations, 'search');
+    const keyInput = walk(tree).find((node) => node.props && node.props['data-channel-key'] === 'deepseek-api');
+    assert.ok(keyInput, '选中的通道需要 Key 时应渲染「通道 Key」');
+    assert.equal(keyInput.props.type, 'password');
+    assert.equal(keyInput.props.defaultValue, '', 'secret 字段读不回来，密码框必须从空开始');
+    assert.equal(keyInput.props.autoComplete, 'new-password');
+
+    keyInput.props.onBlur(eventOf({ value: '   ' }));
+    assert.equal(scope.writes.length, 0, '空输入不能写：set 是覆盖语义，会抹掉已存的 Key');
+
+    const event = eventOf({ value: 'sk-test-123' });
+    keyInput.props.onBlur(event);
+    assert.deepEqual(scope.writes[scope.writes.length - 1], ['search.providers.deepseek-api.apiKey', 'sk-test-123']);
+    assert.equal(event.target.value, '', '提交后清空输入框，不在 DOM 里留明文');
+
+    // 不需要 Key 的通道（searxng / duckduckgo）不再画一个 disabled 的空框。
+    const picker = controlOf(findByLabel(tree, '填哪条通道的参数'));
+    picker.props.onChange(eventOf({ value: 'searxng' }));
+    const after = renderOfficeTab(registrations, 'search');
+    assert.ok(!walk(after).some((node) => node.props && node.props['data-channel-key'] !== undefined),
+        'searxng 没有 Key，不该出现 Key 输入框');
+    return '只写密码框；空输入不写；无 Key 通道不出框';
 });
 
 await check('主题用下拉，选项覆盖服务端支持的主题', () => {
@@ -2661,7 +2741,16 @@ await check('音频与视频：块间重叠能调到（小数步长，写回 av.
     const after = renderOfficeTab(registrations, 'docs');
     controlOf(findByLabel(after, '块间重叠')).props.onBlur();
     assert.deepEqual(scope.writes[scope.writes.length - 1], ['av.overlapSeconds', 1]);
-    return '写回 av.overlapSeconds，0.5 步长吸附';
+
+    // 上限跟着块长走：服务端夹到 min(30, 块 / 2)，界面不能显示一个存不进去的值。
+    const narrow = makeScope(Object.assign({}, SAMPLE_VALUE, {
+        av: Object.assign({}, SAMPLE_VALUE.av, { chunkSeconds: 40 }),
+    }));
+    const second = loadBundle({ forms: narrow.forms });
+    second.mod.apply(second.ctx);
+    const narrowInput = controlOf(findByLabel(renderOfficeTab(second.registrations, 'docs'), '块间重叠'));
+    assert.equal(narrowInput.props.max, 20, '块 40 秒时重叠上限是 20 秒');
+    return '写回 av.overlapSeconds，0.5 步长吸附；上限随块长变化';
 });
 
 await check('记忆页签：开关与目录写回 memory.<name>；容量控件在召回页签', () => {
@@ -2699,6 +2788,19 @@ await check('记忆页签：开关与目录写回 memory.<name>；容量控件�
     assert.equal(input2.props.value, '8192', '草稿应保留在控件里');
     input2.props.onBlur();
     assert.deepEqual(scope.writes[2], ['memory.userLimitBytes', 8192]);
+});
+
+await check('图库目录的浏览器标题是「选择图库目录」，不是知识库', () => {
+    const scope = makeScope(SAMPLE_VALUE);
+    const { mod, ctx, registrations } = loadBundle({ forms: scope.forms });
+    mod.apply(ctx);
+    const tree = renderOfficeTab(registrations, 'kb');
+    const pick = byProp(tree, 'data-gallery-dir-pick', 'true')[0];
+    assert.ok(pick, '应渲染图库目录的「选择目录」按钮');
+    pick.props.onClick();
+    const opened = textsOf(renderOfficeTab(registrations, 'kb')).join(' ');
+    assert.ok(opened.includes('选择图库目录'), '标题应写明是图库目录：' + opened);
+    assert.ok(!opened.includes('选择知识库目录'), '不能复用知识库的标题');
 });
 
 await check('知识库页签：目录与向量/候选筛选/ANN/融合设置写回 memory.*（第八十五轮）', () => {
@@ -2825,6 +2927,7 @@ await check('知识库设置：高级参数默认折叠、按通道禁用，常�
     const localTree = renderOfficeTab(localBundle.registrations, 'kb');
     assert.equal(controlOf(findByLabel(localTree, 'embedding 端点')).props.disabled, true, 'local 通道下远端参数不生效');
     assert.equal(controlOf(findByLabel(localTree, '本地模型目录')).props.disabled, false, 'local 且已开本地推理，本地参数可编辑');
+    assert.ok(findByLabel(localTree, '推理后端'), '本地参数里有推理后端选择（第一百二十一轮）');
 
     const offScope = makeScope(memorySample((memory) => { memory.embedding.mode = 'off'; }));
     const offBundle = loadBundle({ forms: offScope.forms });
@@ -3127,13 +3230,25 @@ await check('子代理模型：模式下拉与两个文本框写回 subagentMode
     assert.deepEqual(scope.writes[0], ['subagentModel.mode', 'fixed']);
 
     const provider = controlOf(findByLabel(tree, 'Provider 路由名'));
+    assert.equal(provider.props.disabled, true, 'inherit 下 provider 不生效，必须是只读');
     provider.props.onBlur(eventOf({ value: 'deepseek' }));
     assert.deepEqual(scope.writes[1], ['subagentModel.provider', 'deepseek']);
 
     const model = controlOf(findByLabel(tree, '模型 id'));
     assert.ok(model, '应渲染「模型 id」这一行');
+    assert.equal(model.props.disabled, true, 'inherit 下模型 id 不生效，必须是只读');
     model.props.onBlur(eventOf({ value: 'deepseek-chat' }));
     assert.deepEqual(scope.writes[2], ['subagentModel.model', 'deepseek-chat']);
+
+    // 切到 fixed 才可填：样例值改成 fixed，两行恢复可编辑。
+    const fixed = makeScope(Object.assign({}, SAMPLE_VALUE, {
+        subagentModel: Object.assign({}, SAMPLE_VALUE.subagentModel, { mode: 'fixed' }),
+    }));
+    const second = loadBundle({ forms: fixed.forms });
+    second.mod.apply(second.ctx);
+    const fixedTree = renderOfficeTab(second.registrations, 'search');
+    assert.equal(controlOf(findByLabel(fixedTree, 'Provider 路由名')).props.disabled, false);
+    assert.equal(controlOf(findByLabel(fixedTree, '模型 id')).props.disabled, false);
 });
 
 // ── 新-21：办公模式插件（第六十三轮） ─────────────────────────────────────
@@ -4645,6 +4760,64 @@ await check('记忆面板：知识库块检索命中后可读块正文（第八�
     assert.equal(urls[urls.length - 1].includes('kbq='), false, '清空后请求里不该再带 kbq');
 });
 
+await check('知识库：长文档的块清单默认分页、可折叠，页码与块号对得上（第一百二十轮）', async () => {
+    const chunks = [];
+    for (let i = 1; i <= 57; i += 1) {
+        chunks.push({
+            id: 'kb:abc:' + i, n: i, chars: 20, spanText: '字符 ' + (i * 20) + '–' + (i * 20 + 19),
+            header: '第 ' + i + ' 段', outline: ['方法论'], embedded: i % 2 === 0,
+        });
+    }
+    const doc = {
+        docId: 'kb:abc', path: '来源/方法论.md', title: '方法论笔记', tier: 'verified',
+        origin: 'workspace', chunks_total: chunks.length, chunks_missing: 0, selectedChunk: 0,
+        chunks: chunks,
+    };
+    const base = makeSnapshot();
+    const fetchImpl = (url) => {
+        const body = String(url).includes('kbdoc=') ? base && Object.assign({}, base, { kbDoc: doc }) : base;
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+    };
+    const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl });
+    mod.apply(ctx);
+    const panel = regOf(registrations, 'conversation.view', 'office-memory');
+    let tree = await renderPanelLoaded(panel);
+    walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+    tree = await renderPanelLoaded(panel);
+    byProp(tree, 'data-kb-open', 'kb:8f14e45f')[0].props.onClick();
+    tree = await renderPanelLoaded(panel);
+
+    const shown = () => byProp(tree, 'data-kb-chunk').map((n) => n.props['data-kb-chunk']);
+    assert.equal(byProp(tree, 'data-kb-chunks-head', 'true').length, 1, '块清单要有抬头');
+    let head = textsOf(tree).join(' ');
+    assert.ok(head.includes('共 57 块'), '抬头要写总块数：' + head);
+    assert.ok(head.includes('第 1–20 块') && head.includes('第 1/3 页'), '第一页范围与页码要对：' + head);
+    assert.equal(shown().length, 20, '一页只铺 20 张卡，不是 57 张');
+    assert.equal(shown()[0], 'kb:abc:1');
+
+    byProp(tree, 'data-kb-chunks-next', 'true')[0].props.onClick();
+    tree = render(panel);
+    head = textsOf(tree).join(' ');
+    assert.ok(head.includes('第 21–40 块') && head.includes('第 2/3 页'), '下一页窗口要对：' + head);
+    assert.equal(shown().length, 20);
+    assert.equal(shown()[0], 'kb:abc:21', '第二页从第 21 块开始');
+
+    byProp(tree, 'data-kb-chunks-toggle', 'true')[0].props.onClick();
+    tree = render(panel);
+    assert.equal(byProp(tree, 'data-kb-chunks').length, 0, '折叠后不铺块卡片');
+    head = textsOf(tree).join(' ');
+    assert.ok(head.includes('已折叠'), '折叠状态要写在抬头：' + head);
+    byProp(tree, 'data-kb-chunks-toggle', 'true')[0].props.onClick();
+    tree = render(panel);
+    assert.equal(shown().length, 20, '展开后回到原页');
+
+    byProp(tree, 'data-kb-chunks-page-size', 'true')[0].props.onChange(eventOf({ value: '50' }));
+    tree = render(panel);
+    head = textsOf(tree).join(' ');
+    assert.ok(head.includes('第 1–50 块') && head.includes('第 1/2 页'), '每页 50 时窗口重算：' + head);
+    assert.equal(shown().length, 50);
+});
+
 await check('知识库：块检索无命中时把 reason 译成人话，并写出检索词（第一百一十一轮）', async () => {
     const urls = [];
     const empty = makeSnapshot({ kbSearch: { hits: [], matched: 0, truncated: false, reason: 'no-overlap' } });
@@ -5012,6 +5185,11 @@ await check('记忆面板：新建文件夹失败时显示原因、不跳转（�
     const kbTab = walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb');
     kbTab.props.onClick();
     tree = render(panel, props);
+    // 进知识库页签会取一次快照（kbstats），先等这次落地再记基线：下面断言的是
+    // 「新建失败不额外取数」，不是「切页签不许取数」。
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    tree = render(panel, props);
+    const getsBefore = calls.filter((call) => call.url.startsWith('/office-memory/snapshot')).length;
     byProp(tree, 'data-kb-nav', 'new-folder')[0].props.onClick();
     tree = render(panel, props);
     byProp(tree, 'data-kb-new-folder-input', 'true')[0].props.onChange(eventOf({ value: '坏目录' }));
@@ -5025,7 +5203,7 @@ await check('记忆面板：新建文件夹失败时显示原因、不跳转（�
     assert.equal(posts[0].init.method, 'POST');
     assert.deepEqual(JSON.parse(posts[0].init.body), { action: 'kb-folder-create', path: '坏目录' });
     const gets = calls.filter((call) => call.url.startsWith('/office-memory/snapshot'));
-    assert.equal(gets.length, 1, '失败后不重新取数，也不假装已经进去');
+    assert.equal(gets.length, getsBefore, '失败后不重新取数，也不假装已经进去');
     assert.equal(gets[0].url.includes('kbfolder='), false, '失败后仍停在根目录');
     assert.ok(byProp(tree, 'data-kb-crumb', '').length >= 1, '面包屑仍在根');
     assert.equal(byProp(tree, 'data-kb-crumb', '坏目录').length, 0, '不能跳到失败的新目录');
@@ -5056,6 +5234,10 @@ await check('记忆面板：编辑器开着时新建文件夹失败仍显示原�
     const panel = regOf(registrations, 'conversation.view', 'office-memory');
     let tree = await renderPanelLoaded(panel);
     tree = openTab(tree, panel, '知识库（1）');
+    // openTab 会触发一次带 kbstats 的快照；等它落地后记基线，再看失败是否新增。
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    tree = render(panel);
+    const snapshotsBefore = calls.filter((call) => call.url.startsWith('/office-memory/snapshot')).length;
 
     byProp(tree, 'data-memory-edit', 'kb:8f14e45f')[0].props.onClick();
     tree = render(panel);
@@ -5074,7 +5256,7 @@ await check('记忆面板：编辑器开着时新建文件夹失败仍显示原�
     assert.equal(byProp(tree, 'data-memory-editor', 'kb-doc').length, 1, '错误不能把已打开的编辑器收起');
     assert.equal(byProp(tree, 'data-kb-crumb', '坏目录').length, 0, '失败不能跳转');
     assert.equal(byProp(tree, 'data-kb-new-folder', 'true').length, 1, '草稿保留，方便改名重试');
-    assert.equal(calls.filter((call) => call.url.startsWith('/office-memory/snapshot')).length, 1, '失败不再取快照');
+    assert.equal(calls.filter((call) => call.url.startsWith('/office-memory/snapshot')).length, snapshotsBefore, '失败不再取快照');
 });
 
 await check('记忆面板：新建成功后快照失败保留父目录并给出确认/重试（第一〇七轮）', async () => {
@@ -5384,6 +5566,133 @@ await check('记忆面板：知识库改正文与多块合成摘要都走写入�
     assert.equal(summaryPayload.text, '两块合起来是方法论。');
 });
 
+// ── 两块相似度与向量状态（第一百一十三轮）──────────────────────────────────
+//
+// 相似度只在点按钮时算一次：面板不随勾选自动发请求。词法与向量都由服务端算，
+// 无向量时按 reason 说清原因，不拿 0 分冒充「不相似」。
+
+await check('记忆面板：块卡片标向量状态、选中两块可测词法与向量相似度，缺向量如实说原因（第一百一十三轮）', async () => {
+    const calls = [];
+    let nextVector = { available: true, score: 0.8125, dim: 256, model: 'local-hash' };
+    const kbDoc = {
+        action: 'kb-doc', docId: 'kb:8f14e45f', path: '来源/方法论.md', title: '方法论笔记',
+        tier: 'verified', at: '2026-09-30T10:00:00.000Z', origin: 'workspace',
+        text: '# 方法论\n\n第一段。\n\n## 第二段\n\n第二段。',
+        chunks: [
+            { id: 'kb:8f14e45f:1', n: 1, chars: 8, span: { start: 1, end: 8 }, spanText: '字符 1–8', outline: ['方法论'], header: '# 方法论', embedded: true },
+            { id: 'kb:8f14e45f:2', n: 2, chars: 9, span: { start: 9, end: 18 }, spanText: '字符 9–18', outline: ['第二段'], header: '## 第二段', embedded: false },
+        ],
+        chunks_total: 2, chunks_missing: 0, chunks_embedded: 1, total: 2,
+    };
+    const fetchImpl = (url, init) => {
+        calls.push({ url, init });
+        if (init && init.method === 'POST') {
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, result: {
+                action: 'kb-compare',
+                a: { id: 'kb:8f14e45f:1', n: 1, docId: 'kb:8f14e45f', docPath: '来源/方法论.md' },
+                b: { id: 'kb:8f14e45f:2', n: 2, docId: 'kb:8f14e45f', docPath: '来源/方法论.md' },
+                lexical: { score: 0.25, shared: 2, union: 8 },
+                vector: nextVector,
+            } }) });
+        }
+        const body = String(url).includes('kbdoc=') ? makeSnapshot({ kbDoc }) : makeSnapshot();
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+    };
+    const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl });
+    mod.apply(ctx);
+    const panel = regOf(registrations, 'conversation.view', 'office-memory');
+    let tree = await renderPanelLoaded(panel);
+    tree = openTab(tree, panel, '知识库（1）');
+    byProp(tree, 'data-kb-open', 'kb:8f14e45f')[0].props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    tree = render(panel);
+
+    const oneCard = byProp(tree, 'data-kb-chunk', 'kb:8f14e45f:1')[0];
+    const twoCard = byProp(tree, 'data-kb-chunk', 'kb:8f14e45f:2')[0];
+    assert.ok(textsOf(oneCard).some((t) => t.includes('有向量')), '有向量的块要标出来');
+    assert.ok(textsOf(twoCard).some((t) => t.includes('无向量')), '没向量的块也要标出来');
+
+    const run = byProp(tree, 'data-kb-compare-run', 'true')[0];
+    assert.ok(run, '选择条要有「测相似度」');
+    assert.equal(run.props.disabled, true, '一块都不选时不能点');
+    byProp(tree, 'data-kb-select', 'kb:8f14e45f:1')[0].props.onChange();
+    tree = render(panel);
+    assert.equal(byProp(tree, 'data-kb-compare-run', 'true')[0].props.disabled, true, '只选一块时仍不能点');
+    byProp(tree, 'data-kb-select', 'kb:8f14e45f:2')[0].props.onChange();
+    tree = render(panel);
+    const ready = byProp(tree, 'data-kb-compare-run', 'true')[0];
+    assert.equal(ready.props.disabled, false, '正好两块才能点');
+    assert.equal(calls.filter((call) => call.init && call.init.method === 'POST').length, 0, '勾选本身不该发请求');
+
+    ready.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    tree = render(panel);
+    const payload = JSON.parse(calls.filter((call) => call.init && call.init.method === 'POST').pop().init.body);
+    assert.equal(payload.action, 'kb-compare');
+    assert.deepEqual([payload.a, payload.b], ['kb:8f14e45f:1', 'kb:8f14e45f:2']);
+    assert.ok(byProp(tree, 'data-kb-compare', 'true')[0], '结果面板要出现');
+    const lexical = byProp(tree, 'data-kb-compare-lexical')[0];
+    assert.ok(textsOf(lexical).some((t) => t.includes('0.250') && t.includes('共同 2') && t.includes('并集 8')), '词法要给分与词数');
+    const vector = byProp(tree, 'data-kb-compare-vector')[0];
+    assert.ok(textsOf(vector).some((t) => t.includes('0.813') && t.includes('256 维') && t.includes('local-hash')), '向量要给分、维度与模型');
+
+    nextVector = { available: false, reason: 'missing' };
+    byProp(tree, 'data-kb-compare-run', 'true')[0].props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    tree = render(panel);
+    const missing = byProp(tree, 'data-kb-compare-vector-missing', 'missing')[0];
+    assert.ok(missing, '缺向量要按 reason 显示');
+    assert.ok(textsOf(missing).some((t) => t.includes('还没有向量')), '不拿 0 分冒充');
+    assert.equal(byProp(tree, 'data-kb-compare-vector').length, 0, '缺向量时不能画一条 0 分的余弦');
+
+    byProp(tree, 'data-kb-compare-close', 'true')[0].props.onClick();
+    tree = render(panel);
+    assert.equal(byProp(tree, 'data-kb-compare', 'true').length, 0, '关闭后结果面板要收掉');
+});
+
+await check('记忆面板：块向量覆盖不全时给「补向量（N 块）」，点一次按批补齐并写回执（第一百一十九轮）', async () => {
+    const calls = [];
+    let stats = { chunks: 12, embedded: 7, pending: 5 };
+    const fetchImpl = (url, init) => {
+        calls.push({ url, init });
+        if (init && init.method === 'POST') {
+            // 点了之后服务端补完：下一次快照里待补归零，按钮就该收掉。
+            stats = { chunks: 12, embedded: 12, pending: 0 };
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+                ok: true, action: 'kb-embed',
+                result: { ok: true, action: 'kb-embed', embedded: 5, pending: 0, total: 5, mode: 'local', model: 'bge-small-zh-v1.5', route: 'local' },
+            }) });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(makeSnapshot({ kbEmbedding: stats })) });
+    };
+    const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl });
+    mod.apply(ctx);
+    const panel = regOf(registrations, 'conversation.view', 'office-memory');
+    let tree = await renderPanelLoaded(panel);
+    tree = openTab(tree, panel, '知识库（1）');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    tree = render(panel);
+
+    const button = byProp(tree, 'data-kb-embed-run', 'true')[0];
+    assert.ok(button, '有缺向量的块时工具栏要给补向量入口');
+    assert.ok(textsOf(button).some((t) => t.includes('补向量') && t.includes('5 块')), '按钮上要写出还缺几块');
+    assert.ok(calls.some((call) => String(call.url).includes('kbstats=1')), '快照要带 kbstats=1 才拿得到覆盖数');
+
+    button.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    tree = render(panel);
+    const post = calls.filter((call) => call.init && call.init.method === 'POST').pop();
+    assert.ok(post, '点按钮要发写入请求');
+    const payload = JSON.parse(post.init.body);
+    assert.equal(payload.action, 'kb-embed');
+    assert.equal(payload.limit, 200, '一次补 200 块，界面上的数字能持续动');
+    const note = byProp(tree, 'data-kb-upload-note', 'true')[0];
+    assert.ok(note, '补向量结果要写回执');
+    assert.ok(textsOf(note).some((t) => t.includes('已补 5 块') && t.includes('全库已就绪')), '回执要写补了几块、是否齐了');
+    assert.equal(byProp(tree, 'data-kb-progress', 'embed').length, 0, '补完要收掉进度条');
+    assert.equal(byProp(tree, 'data-kb-embed-run').length, 0, '待补归零后按钮要收掉');
+});
+
 await check('记忆面板：知识库文档可删、块关系可加可解（第八十九轮）', async () => {
     const calls = [];
     const kbDoc = {
@@ -5559,6 +5868,27 @@ await check('记忆面板：环境没有 fetch 时给出可读提示，不抛错
     const tree = render(panel);
     const texts = textsOf(tree);
     assert.ok(texts.some((t) => t.includes('没有 fetch')), '应提示当前环境没有 fetch');
+});
+
+await check('记忆首屏：取数带超时信号，悬挂时明确报超时而不是一直转圈', async () => {
+    let signal = null;
+    const fetchImpl = (url, init) => {
+        signal = init && init.signal;
+        const error = new Error('The operation was aborted.');
+        error.name = 'AbortError';
+        return Promise.reject(error);
+    };
+    const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl });
+    mod.apply(ctx);
+    const panel = regOf(registrations, 'conversation.view', 'office-memory');
+    const tree = render(panel);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(signal && typeof signal.aborted === 'boolean', '首屏请求必须带 AbortSignal（服务重启后 fetch 会悬挂）');
+    const after = render(panel);
+    const texts = textsOf(after);
+    assert.ok(texts.some((t) => t.includes('读取记忆超时')), '超时应显示可读提示：' + texts.join(' | '));
+    assert.ok(!texts.some((t) => t.includes('正在读取记忆')), '超时后不能继续转圈');
+    assert.ok(tree, '原渲染树保留');
 });
 
 // ── 新增：记忆面板的可视化 ────────────────────────────────────────────────
@@ -7050,6 +7380,236 @@ await check('知识库：文档搜索为空时给「清空搜索」，不让人�
     assert.ok(byProp(tree, 'data-kb-file', 'kb:8f14e45f').length >= 1, '清空后要回到完整文档清单');
 });
 
+/** 假 sessionStorage：同一份对象跨两个 bundle 就等价于「刷新页面」。 */
+function makeSessionStorageFake() {
+    const data = new Map();
+    return {
+        data,
+        getItem: (key) => (data.has(String(key)) ? data.get(String(key)) : null),
+        setItem: (key, value) => { data.set(String(key), String(value)); },
+        removeItem: (key) => { data.delete(String(key)); },
+        clear: () => { data.clear(); },
+    };
+}
+
+await check('知识库：切走（卸载）再回来，待入库卡、正文与勾选都接得回来（第一百一十七轮）', async () => {
+    const uploads = [];
+    const fetchImpl = (url, init) => {
+        const text = String(url);
+        if (text.includes('/office-memory/kb-upload')) {
+            const body = JSON.parse(String((init && init.body) || '{}'));
+            if (body.preview === true) {
+                return jsonResponse({ ok: true, action: 'kb-preview', result: {
+                    action: 'kb-preview', kind: 'text', name: '笔记.txt', ext: '.txt', bytes: 6,
+                    chars: 2, chunks: 1, head: '正文', truncated: false, images: 0, note: '',
+                } });
+            }
+            uploads.push(body);
+            return jsonResponse({ ok: true, action: 'kb-upload', result: {
+                action: 'kb-ingest', path: 'uploads/笔记.txt', chars: 2, chunks: 1,
+            } });
+        }
+        return jsonResponse(makeSnapshot());
+    };
+    const restore = kbFileReaderFake();
+    try {
+        const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl });
+        mod.apply(ctx);
+        const panel = regOf(registrations, 'conversation.view', 'office-memory');
+        let tree = await renderPanelLoaded(panel);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+        tree = render(panel);
+        byProp(tree, 'data-kb-upload-input', 'true')[0].props.onChange({ target: { files: [
+            { name: '笔记.txt', __body: '正文' },
+        ] } });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        tree = render(panel);
+        assert.equal(byProp(tree, 'data-kb-preview-item', '笔记.txt').length, 1, '先要有卡');
+        // 丢掉所有 hook 状态 = 组件被卸载；模块级现场应当还在。
+        currentFake.resetStore();
+        tree = render(panel);
+        // 重新挂载后默认停在记忆页签（和真实宿主一样）：先回知识库，再看现场。
+        walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+        tree = render(panel);
+        // 重新挂载后还会发一次快照请求：等它落地，知识库正文才会画出来。
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        tree = render(panel);
+        assert.equal(byProp(tree, 'data-kb-preview-item', '笔记.txt').length, 1, '切走再回来，待入库卡要接回来');
+        byProp(tree, 'data-kb-preview-ingest', '笔记.txt')[0].props.onClick();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        assert.equal(uploads.length, 1, '接回来的卡必须还能入库');
+        assert.equal(uploads[0].data, Buffer.from('正文').toString('base64'), '正文引用也要接回来');
+    } finally {
+        restore();
+    }
+});
+
+await check('知识库：识别结果切走再回来还在，不用重新花钱识别（第一百一十七轮）', async () => {
+    const fetchImpl = (url, init) => {
+        const text = String(url);
+        if (text.includes('/office-memory/kb-upload')) {
+            const body = JSON.parse(String((init && init.body) || '{}'));
+            if (body.preview === true) {
+                return jsonResponse({ ok: true, action: 'kb-preview', result: {
+                    action: 'kb-preview', kind: 'scan', name: '扫描件.png', ext: '.png', bytes: 2048,
+                    chars: 0, chunks: 1, head: '', truncated: false, images: 1,
+                    note: '这份文件没有可抽取的文本层。',
+                } });
+            }
+        }
+        if (text.includes('/office-memory/ocr')) {
+            return jsonResponse({
+                ok: true, fileName: '扫描件.png', pageCount: 1,
+                pages: [{ index: 0, text: '识别出来的正文', finishReason: 'stop' }],
+                usage: { total_tokens: 12 }, bytes: 2048, ms: 880, text: '识别出来的正文',
+            });
+        }
+        return jsonResponse(makeSnapshot());
+    };
+    const restore = kbFileReaderFake();
+    try {
+        const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl });
+        mod.apply(ctx);
+        const panel = regOf(registrations, 'conversation.view', 'office-memory');
+        let tree = await renderPanelLoaded(panel);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+        tree = render(panel);
+        byProp(tree, 'data-kb-upload-input', 'true')[0].props.onChange({ target: { files: [
+            { name: '扫描件.png', __body: 'png-bytes' },
+        ] } });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        tree = render(panel);
+        byProp(tree, 'data-kb-preview-ocr', '扫描件.png')[0].props.onClick();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        tree = render(panel);
+        assert.equal(byProp(tree, 'data-kb-ocr-text', 'true')[0].props.value, '识别出来的正文', '先要有识别结果');
+        currentFake.resetStore();
+        tree = render(panel);
+        walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+        tree = render(panel);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        tree = render(panel);
+        const textarea = byProp(tree, 'data-kb-ocr-text', 'true')[0];
+        assert.ok(textarea, '切走再回来，识别结果面板要还在');
+        assert.equal(textarea.props.value, '识别出来的正文', '识别正文不能丢（一次 OCR 按页计费）');
+    } finally {
+        restore();
+    }
+});
+
+await check('知识库：刷新 / 切走再回来后，待入库卡与正文都还在（第一百一十七轮）', async () => {
+    const storage = makeSessionStorageFake();
+    const uploads = [];
+    const fetchImpl = (url, init) => {
+        const text = String(url);
+        if (text.includes('/office-memory/kb-upload')) {
+            const body = JSON.parse(String((init && init.body) || '{}'));
+            if (body.preview === true) {
+                return jsonResponse({ ok: true, action: 'kb-preview', result: {
+                    action: 'kb-preview', kind: 'text', name: '笔记.txt', ext: '.txt', bytes: 6,
+                    chars: 2, chunks: 1, head: '正文', truncated: false, images: 0, note: '',
+                } });
+            }
+            uploads.push(body);
+            return jsonResponse({ ok: true, action: 'kb-upload', result: {
+                action: 'kb-ingest', path: 'uploads/笔记.txt', chars: 2, chunks: 1,
+            } });
+        }
+        return jsonResponse(makeSnapshot());
+    };
+    const restore = kbFileReaderFake();
+    try {
+        // 第一个 bundle：添加预览卡（正文在内存里，也会被写进 sessionStorage）。
+        {
+            const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl, sessionStorage: storage });
+            mod.apply(ctx);
+            const panel = regOf(registrations, 'conversation.view', 'office-memory');
+            let tree = await renderPanelLoaded(panel);
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+            tree = render(panel);
+            byProp(tree, 'data-kb-upload-input', 'true')[0].props.onChange({ target: { files: [
+                { name: '笔记.txt', __body: '正文' },
+            ] } });
+            await new Promise((resolve) => setTimeout(resolve, 40));
+            tree = render(panel);
+            assert.equal(byProp(tree, 'data-kb-preview-item', '笔记.txt').length, 1, '先要有卡');
+        }
+        // 第二个 bundle：模块级现场是空的，只有 sessionStorage —— 等价于刷新。
+        const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl, sessionStorage: storage });
+        mod.apply(ctx);
+        const panel = regOf(registrations, 'conversation.view', 'office-memory');
+        let tree = await renderPanelLoaded(panel);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+        tree = render(panel);
+        assert.equal(byProp(tree, 'data-kb-preview-item', '笔记.txt').length, 1, '刷新后待入库卡要回来');
+        byProp(tree, 'data-kb-preview-ingest', '笔记.txt')[0].props.onClick();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        assert.equal(uploads.length, 1, '恢复出来的卡必须还能入库');
+        assert.equal(uploads[0].data, Buffer.from('正文').toString('base64'), '正文也要一起恢复');
+    } finally {
+        restore();
+    }
+});
+
+await check('知识库：刷新后正文拿不回来的卡会移除并说明，而不是留一张点了就失败的卡（第一百一十七轮）', async () => {
+    // 手工造一份「只有元数据、没有正文」的旧现场：模拟大 base64 没落进 sessionStorage。
+    const storage = makeSessionStorageFake();
+    storage.setItem('dsh-office-mode.kb-session.v1:default', JSON.stringify({
+        version: 1,
+        values: {
+            kbPreviews: [{
+                key: '大图.png#0#1', name: '大图.png', ext: '.png', kind: 'image', bytes: 9 * 1024 * 1024,
+                chars: 0, chunks: 0, images: 1, head: '', note: '', folder: '',
+            }],
+            kbEstimate: null, kbPaused: null, kbUploadNote: '', kbAi: false, kbAiModel: '',
+        },
+        bodies: {},
+        pending: null,
+    }));
+    const { mod, ctx, registrations } = loadBundle({ fetch: () => jsonResponse(makeSnapshot()), sessionStorage: storage });
+    mod.apply(ctx);
+    const panel = regOf(registrations, 'conversation.view', 'office-memory');
+    let tree = await renderPanelLoaded(panel);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+    tree = render(panel);
+    assert.equal(byProp(tree, 'data-kb-preview-item', '大图.png').length, 0, '没有正文的卡不能留在待入库里');
+    assert.ok(textsOf(tree).some((t) => t.includes('正文没能保留')), '要如实说明为什么消失');
+});
+
+await check('知识库：模型开关的勾选刷新后保留（第一百一十七轮）', async () => {
+    const storage = makeSessionStorageFake();
+    const snapshot = makeSnapshot();
+    snapshot.config = Object.assign({}, snapshot.config, {
+        kbLlm: { mode: 'host', provider: 'deepseek', model: 'deepseek-chat', chunking: true, summary: true, ready: true, reason: '' },
+    });
+    const fetchImpl = () => jsonResponse(snapshot);
+    {
+        const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl, sessionStorage: storage });
+        mod.apply(ctx);
+        const panel = regOf(registrations, 'conversation.view', 'office-memory');
+        let tree = await renderPanelLoaded(panel);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+        tree = render(panel);
+        const toggle = byProp(tree, 'data-kb-ai-toggle', 'true')[0];
+        assert.ok(toggle, '模型开关要能勾');
+        toggle.props.onChange({ target: { checked: true } });
+    }
+    const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl, sessionStorage: storage });
+    mod.apply(ctx);
+    const panel = regOf(registrations, 'conversation.view', 'office-memory');
+    let tree = await renderPanelLoaded(panel);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+    tree = render(panel);
+    assert.equal(byProp(tree, 'data-kb-ai-toggle', 'true')[0].props.checked, true, '刷新后勾选要保留，不能悄悄关掉');
+});
+
 // 统一入口（第九十五轮）：选完文件只预览；扫描件必须**显式**点「识别文字」才发给 OCR。
 function kbFileReaderFake() {
     const previous = globalThis.FileReader;
@@ -7111,7 +7671,8 @@ await check('知识库：添加文件先预览、不自动识别；扫描件点�
         assert.ok(card, '预览卡要出现');
         assert.equal(card.props['data-kb-preview-kind'], 'scan', '扫描件要标成 scan');
         assert.ok(textsOf(tree).some((t) => t.includes('没有可抽取的文本层')), '预览要说明为什么需要识别');
-        assert.equal(byProp(tree, 'data-kb-preview-ingest', '扫描件.png').length, 0, '扫描件没有文本，不给「入库」误导');
+        // 第一百一十六轮起扫描件也能直接「入库」：服务端确认后才自动识别，预览阶段仍不发 OCR。
+        assert.equal(byProp(tree, 'data-kb-preview-ingest', '扫描件.png').length, 1, '扫描件可以直接入库（确认后自动识别）');
         const ocrButton = byProp(tree, 'data-kb-preview-ocr', '扫描件.png')[0];
         assert.ok(ocrButton, '扫描件要给显式的「识别文字」按钮');
 
@@ -7128,6 +7689,57 @@ await check('知识库：添加文件先预览、不自动识别；扫描件点�
         assert.equal(byProp(tree, 'data-kb-ocr-panel', 'true').length, 1, '结果要就地展开一个面板');
         assert.equal(byProp(tree, 'data-kb-ocr-text', 'true')[0].props.value, '识别出来的正文');
         assert.equal(byProp(tree, 'data-kb-ocr-save', 'true').length, 1, '结果面板要能「存为知识库笔记」');
+    } finally {
+        restore();
+    }
+});
+
+// 第一百一十六轮：没勾模型时，扫描件也能一键入库 —— 服务端在写入前自动识别。
+await check('知识库：扫描件直接入库时让服务端自动识别，不必先单独识别一次（第一百一十六轮）', async () => {
+    const calls = [];
+    const fetchImpl = (url, init) => {
+        const text = String(url);
+        calls.push({ url: text, body: init && init.body ? JSON.parse(String(init.body)) : null });
+        if (text.includes('/office-memory/snapshot')) return jsonResponse(makeSnapshot());
+        if (text.includes('/office-memory/ocr')) {
+            return jsonResponse({ ok: true, text: '不该单独识别的正文' });
+        }
+        if (text.includes('/office-memory/kb-upload')) {
+            const body = JSON.parse(String((init && init.body) || '{}'));
+            if (body.preview === true) {
+                return jsonResponse({ ok: true, action: 'kb-preview', result: {
+                    action: 'kb-preview', kind: 'scan', name: '扫描件.png', ext: '.png', bytes: 2048,
+                    chars: 0, chunks: 1, head: '', truncated: false, images: 1,
+                    note: '这份文件没有可抽取的文本层（是扫描件）。',
+                } });
+            }
+            return jsonResponse({ ok: true, action: 'kb-upload', result: {
+                action: 'kb-ingest', path: 'uploads/扫描件.png', chars: 12, chunks: 1, ocr: true,
+            } });
+        }
+        return jsonResponse(makeSnapshot());
+    };
+    const restore = kbFileReaderFake();
+    try {
+        const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl });
+        mod.apply(ctx);
+        const panel = regOf(registrations, 'conversation.view', 'office-memory');
+        let tree = await renderPanelLoaded(panel);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+        tree = render(panel);
+        byProp(tree, 'data-kb-upload-input', 'true')[0].props.onChange({ target: { files: [{ name: '扫描件.png', __body: 'png-bytes' }] } });
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        tree = render(panel);
+        byProp(tree, 'data-kb-preview-ingest', '扫描件.png')[0].props.onClick();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        const uploads = calls.filter((call) => call.url.includes('/office-memory/kb-upload')
+            && call.body && call.body.preview !== true);
+        assert.equal(uploads.length, 1, '点一次入库只发一次写入请求');
+        assert.equal(uploads[0].body.ocr, 'auto', '写入时允许服务端自动识别');
+        assert.equal(uploads[0].body.ai, false, '没勾模型就不调模型');
+        assert.equal(calls.filter((call) => call.url.includes('/office-memory/ocr')).length, 0,
+            '不再要求先单独识别一次');
     } finally {
         restore();
     }
@@ -7286,33 +7898,36 @@ await check('知识库：8–24 MB 的扫描件先本地预检——不读、不
 });
 
 
-await check('知识库：8–24 MB 的 PDF 预览自动拆分，每份一张待入库卡（第一百一十轮）', async () => {
+await check('知识库：8 MB 以上的 PDF 一律走分片通道，入库时合并成一条文档（第一百一十五轮）', async () => {
+    const stageUploads = [];
     const uploads = [];
+    const token = '2b7f4c9e-3d1a-4e6f-8a2b-7c9d1e3f5a7b';
     const fetchImpl = (url, init) => {
         const text = String(url);
+        const request = init || {};
+        if (text.includes('/office-memory/kb-stage')) {
+            stageUploads.push({ url: text, headers: request.headers || {}, body: request.body });
+            return jsonResponse({ ok: true, action: 'kb-stage', result: {
+                action: 'kb-stage', token: token, name: '大文档.pdf', bytes: 12 * 1024 * 1024, pages: 2,
+                parts: [
+                    {
+                        index: 0, name: '大文档（第1页）.pdf', from: 1, to: 1, pages: 1, bytes: 1024,
+                        kind: 'text', ocrEligible: false, chars: 120, chunks: 1, head: '第一页正文',
+                        truncated: false, images: 0, note: '',
+                    },
+                    {
+                        index: 1, name: '大文档（第2页）.pdf', from: 2, to: 2, pages: 1, bytes: 2048,
+                        kind: 'text', ocrEligible: false, chars: 240, chunks: 2, head: '第二页正文',
+                        truncated: false, images: 0, note: '',
+                    },
+                ],
+            } });
+        }
         if (text.includes('/office-memory/kb-upload')) {
-            const body = JSON.parse(String((init && init.body) || '{}'));
-            uploads.push(body);
-            if (body.preview === true) {
-                return jsonResponse({ ok: true, action: 'kb-preview', result: {
-                    action: 'kb-preview', kind: 'split', name: '大文档.pdf', ext: 'pdf', bytes: 12 * 1024 * 1024,
-                    ocrEligible: true, note: '文件有 12582912 字节，已按页拆成 2 份（每份不超过 4MB 字节）；逐份确认入库。',
-                    parts: [
-                        {
-                            name: '大文档（第1页）.pdf', kind: 'text', pageFrom: 1, pageTo: 1, pages: 1,
-                            bytes: 1024, chars: 120, chunks: 1, head: '第一页正文', truncated: false, images: 0,
-                            data: Buffer.from('pdf-one').toString('base64'), ocrEligible: false, note: '',
-                        },
-                        {
-                            name: '大文档（第2页）.pdf', kind: 'text', pageFrom: 2, pageTo: 2, pages: 1,
-                            bytes: 2048, chars: 240, chunks: 2, head: '第二页正文', truncated: false, images: 0,
-                            data: Buffer.from('pdf-two').toString('base64'), ocrEligible: false, note: '',
-                        },
-                    ],
-                } });
-            }
+            uploads.push(JSON.parse(String(request.body || '{}')));
             return jsonResponse({ ok: true, action: 'kb-upload', result: {
-                action: 'kb-ingest', folder: body.folder, chars: 120, chunks: 1, ai: { mode: 'off' },
+                action: 'kb-ingest', folder: '', chars: 360, chunks: 3, ai: { mode: 'off' },
+                merged: { name: '大文档.pdf', parts: 2, pages: 2, skipped: [], note: '已把 2 段按页序合并成一份文档。' },
             } });
         }
         return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(makeSnapshot()) });
@@ -7332,25 +7947,136 @@ await check('知识库：8–24 MB 的 PDF 预览自动拆分，每份一张待�
         await new Promise((resolve) => setTimeout(resolve, 40));
         tree = render(panel);
 
-        assert.equal(uploads.length, 1, '大 PDF 要像普通文件一样发一次预览请求');
-        assert.equal(uploads[0].preview, true);
-        assert.equal(reader.reads.length, 1, '大 PDF 预览必须读一次内容');
-        assert.equal(byProp(tree, 'data-kb-preview-item', '大文档（第1页）.pdf').length, 1, '第一份拆分卡要在');
-        assert.equal(byProp(tree, 'data-kb-preview-item', '大文档（第2页）.pdf').length, 1, '第二份拆分卡要在');
+        assert.equal(reader.reads.length, 0, '8 MB 以上不再读成 base64，直接走原始体分片通道');
+        assert.equal(stageUploads.length, 1, '只发一次分片暂存');
+        assert.equal(uploads.filter((one) => one.preview === true).length, 0, '不再发预览请求');
+        assert.equal(byProp(tree, 'data-kb-preview-item', '大文档（第1页）.pdf').length, 1, '第一份分片卡要在');
+        assert.equal(byProp(tree, 'data-kb-preview-item', '大文档（第2页）.pdf').length, 1, '第二份分片卡要在');
         const first = byProp(tree, 'data-kb-preview-item', '大文档（第1页）.pdf')[0];
-        assert.equal(first.props['data-kb-preview-kind'], 'text', '拆分卡按实际抽取类型显示');
-        assert.ok(textsOf(first).some((t) => t.includes('120 字') && t.includes('1 块')), '每份要独立报字数与块数');
-        assert.ok(byProp(first, 'data-kb-preview-ingest', '大文档（第1页）.pdf')[0], '每份都要有独立的入库按钮');
+        assert.ok(textsOf(first).some((t) => t.includes('同一份文档 · 2 段')), '第一张卡要说明这是同一份文档');
+        assert.equal(byProp(tree, 'data-kb-preview-ingest', '大文档（第1页）.pdf').length, 0, '分片卡不再各给入库按钮');
+        assert.equal(byProp(tree, 'data-kb-preview-item', '大文档（第2页）.pdf')[0]
+            ? byProp(byProp(tree, 'data-kb-preview-item', '大文档（第2页）.pdf')[0], 'data-kb-preview-ingest').length : 0,
+        0, '后续分片卡同样不给第二个入口');
+        assert.equal(byProp(tree, 'data-kb-estimate', 'true').length, 1, '加完文件就自动出预估卡，不用先点「全部入库」');
+        assert.equal(byProp(tree, 'data-kb-estimate-batch', 'true').length, 1, '预估卡按份汇总');
+        // 没勾模型：自动预估只给「确认卡」，不发任何模型请求（一次调用都不该有）。
+        assert.equal(uploads.length, 0, '未启用模型时不能因为加文件就发请求');
 
-        byProp(tree, 'data-kb-preview-ingest', '大文档（第1页）.pdf')[0].props.onClick();
+        byProp(tree, 'data-kb-estimate-start', 'true')[0].props.onClick();
         await new Promise((resolve) => setTimeout(resolve, 40));
         tree = render(panel);
-        assert.equal(uploads.length, 2, '点哪一份才入库哪一份');
-        assert.equal(uploads[1].name, '大文档（第1页）.pdf');
-        assert.equal(uploads[1].preview, undefined, '第二次不是预览');
-        assert.equal(uploads[1].data, Buffer.from('pdf-one').toString('base64'), '发拆分后的那一份内容');
-        assert.equal(byProp(tree, 'data-kb-preview-item', '大文档（第1页）.pdf').length, 0, '入库后的那份卡要收掉');
-        assert.equal(byProp(tree, 'data-kb-preview-item', '大文档（第2页）.pdf').length, 1, '没点的那份要留下');
+        const ingestCall = uploads.find((one) => one.aiEstimate !== true);
+        assert.ok(ingestCall, '确认后写一份文档');
+        assert.equal(ingestCall.name, '大文档.pdf', '文档名用原文件名，不叫「第1页」');
+        assert.deepEqual(ingestCall.stage, { token: token, merge: true }, '入库只带暂存坐标并要求合并');
+        assert.equal(ingestCall.ocr, 'auto', '确认后缺文本层的段由服务端自动识别');
+        assert.equal(ingestCall.preview, undefined, '不是预览');
+        assert.equal(byProp(tree, 'data-kb-preview-item', '大文档（第1页）.pdf').length, 0, '合并入库后整组卡都收掉');
+        assert.equal(byProp(tree, 'data-kb-preview-item', '大文档（第2页）.pdf').length, 0, '第二张也不能留在面板上');
+        assert.ok(textsOf(tree).some((t) => t.includes('分片合并：2 段')), '回执要说明合并了几段');
+    } finally {
+        reader.restore();
+    }
+});
+
+// ── 分片通道（第一百一十三轮）：80 MB 的 PDF 不再在预检阶段被拒 ──────────────
+//
+// 24 MB 以上、后缀是 pdf 的文件改走原始体上传：不读 base64、不拼 JSON，服务端按页拆完
+// 只回元数据；卡片里存 { stage:{token,index} }，入库与识别都按它取片，客户端不重传。
+
+await check('知识库：超过 24 MB 的 PDF 走分片通道——原始体上传、卡片带页范围、入库与识别按 token 取片（第一百一十三轮）', async () => {
+    const stageUploads = [];
+    const partCalls = [];
+    const uploads = [];
+    const ocrCalls = [];
+    const token = '9d1f0b62-1a2c-4c3d-8e4f-5a6b7c8d9e0f';
+    const fetchImpl = (url, init) => {
+        const text = String(url);
+        const request = init || {};
+        if (text.includes('/office-memory/kb-stage-part')) {
+            partCalls.push({ url: text, body: JSON.parse(String(request.body || '{}')) });
+            return jsonResponse({ ok: true, action: 'kb-stage-part', result: { data: Buffer.from('part-bytes').toString('base64') } });
+        }
+        if (text.includes('/office-memory/kb-stage')) {
+            stageUploads.push({ url: text, headers: request.headers || {}, body: request.body, method: request.method });
+            return jsonResponse({ ok: true, action: 'kb-stage', result: {
+                action: 'kb-stage', token: token, name: '大书.pdf', bytes: 80 * 1024 * 1024, pages: 120,
+                parts: [
+                    {
+                        index: 0, name: '大书（第1-40页）.pdf', from: 1, to: 40, pages: 40, bytes: 3 * 1024 * 1024,
+                        kind: 'text', ocrEligible: false, chars: 1200, chunks: 2, head: '第一页正文',
+                        truncated: false, images: 0, note: '',
+                    },
+                    {
+                        index: 1, name: '大书（第41-80页）.pdf', from: 41, to: 80, pages: 40, bytes: 3 * 1024 * 1024,
+                        kind: 'scan', ocrEligible: true, chars: 0, chunks: 0, head: '',
+                        truncated: false, images: 40, note: '扫描件，没有文本层。',
+                    },
+                ],
+            } });
+        }
+        if (text.includes('/office-memory/ocr')) {
+            ocrCalls.push({ url: text, body: JSON.parse(String(request.body || '{}')) });
+            return jsonResponse({ ok: true, fileName: '大书（第41-80页）.pdf', pageCount: 1, text: '识别出来的正文', usage: null, bytes: 12, ms: 9 });
+        }
+        if (text.includes('/office-memory/kb-upload')) {
+            const body = JSON.parse(String(request.body || '{}'));
+            uploads.push(body);
+            return jsonResponse({ ok: true, action: 'kb-upload', result: {
+                action: 'kb-ingest', folder: body.folder, chars: 1200, chunks: 2, ai: { mode: 'off' },
+            } });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(makeSnapshot()) });
+    };
+    const reader = countingFileReader();
+    try {
+        const { mod, ctx, registrations } = loadBundle({ fetch: fetchImpl });
+        mod.apply(ctx);
+        const panel = regOf(registrations, 'conversation.view', 'office-memory');
+        let tree = await renderPanelLoaded(panel);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        walk(tree).find((n) => n.props && n.props.role === 'tab' && n.props['data-tab'] === 'kb').props.onClick();
+        tree = render(panel);
+        const file = { name: '大书.pdf', size: 80 * 1024 * 1024, __body: 'pdf-bytes' };
+        byProp(tree, 'data-kb-upload-input', 'true')[0].props.onChange({ target: { files: [file] } });
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        tree = render(panel);
+
+        assert.equal(reader.reads.length, 0, '分片通道不能先把 80 MB 读成 base64');
+        assert.equal(stageUploads.length, 1, '只发一次分片暂存请求');
+        assert.equal(stageUploads[0].url.includes('/office-memory/kb-stage?'), true, '走原始体端点');
+        assert.equal(stageUploads[0].headers['content-type'], 'application/pdf', '按 PDF 原始字节发');
+        assert.equal(stageUploads[0].body, file, 'body 是文件本身，不是 JSON');
+        assert.equal(uploads.filter((one) => one.preview === true).length, 0, '暂存不是入库，不能夹带预览请求');
+
+        const first = byProp(tree, 'data-kb-preview-item', '大书（第1-40页）.pdf')[0];
+        const second = byProp(tree, 'data-kb-preview-item', '大书（第41-80页）.pdf')[0];
+        assert.ok(first, '第一份分片卡要在');
+        assert.ok(second, '第二份分片卡要在');
+        assert.equal(first.props['data-kb-preview-kind'], 'text');
+        assert.ok(textsOf(first).some((t) => t.includes('第 1–40 页')), '卡片要标出页范围');
+        assert.ok(textsOf(first).some((t) => t.includes('1200 字') && t.includes('2 块')), '每份独立报字数与块数');
+        assert.ok(textsOf(second).some((t) => t.includes('扫描件')), '扫描件分片要如实标类型');
+        assert.equal(byProp(second, 'data-kb-preview-ocr', '大书（第41-80页）.pdf').length, 0, '分片组不再逐片点识别');
+        assert.equal(byProp(tree, 'data-kb-preview-group-note', 'true').length > 0, true, '卡片要说明这一组会合并成一条文档');
+        assert.equal(byProp(tree, 'data-kb-estimate', 'true').length, 1, '加完文件直接出预估卡');
+        assert.equal(uploads.length, 0, '未启用模型时自动预估不发请求');
+
+        byProp(tree, 'data-kb-estimate-start', 'true')[0].props.onClick();
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        tree = render(panel);
+        const ingestCall = uploads.find((one) => one.aiEstimate !== true);
+        assert.ok(ingestCall, '确认后写库');
+        assert.equal(ingestCall.name, '大书.pdf', '合并后的文档用原文件名');
+        assert.deepEqual(ingestCall.stage, { token: token, merge: true }, '入库只带暂存坐标并要求合并');
+        assert.equal(ingestCall.ocr, 'auto', '扫描段由服务端自动识别');
+        assert.equal('data' in ingestCall, false, '内容不重传');
+        assert.equal('text' in ingestCall, false, '内容不重传');
+        assert.equal(partCalls.length, 0, '客户端不再逐片取回字节');
+        assert.equal(ocrCalls.length, 0, '识别在服务端完成，客户端不发 OCR 请求');
+        assert.equal(byProp(tree, 'data-kb-preview-item', '大书（第1-40页）.pdf').length, 0, '合并入库后整组卡都收掉');
+        assert.equal(byProp(tree, 'data-kb-preview-item', '大书（第41-80页）.pdf').length, 0, '扫描件那张也一起收掉');
     } finally {
         reader.restore();
     }
@@ -7542,12 +8268,12 @@ function ndjsonResponse(events, gapMs = 0) {
     });
 }
 function galleryListBody() {
-    return { ok: true, total: 2, offset: 0, limit: 200, items: [galleryA, galleryB] };
+    return { ok: true, total: 2, offset: 0, limit: 48, items: [galleryA, galleryB] };
 }
 function gallerySearchBody(allowUpload = false) {
     // 照服务端真实口径：未带 allowUpload 时 textVector 退回本地哈希、imageText 不发。
     return {
-        ok: true, query: '深色', imageId: '', total: 1, limit: 60,
+        ok: true, query: '深色', imageId: '', total: 1, limit: 48, offset: 0,
         signals: {
             lexical: { used: true, note: '词法命中 1 张。' },
             tag: { used: true, note: '标签命中 1 张。' },
@@ -7636,6 +8362,55 @@ await check('图库：点页签按真实端点取状态与列表，左树右网�
     byProp(opened, 'data-gallery-preview-close', 'true')[0].props.onClick();
     const closed = render(panel);
     assert.equal(byProp(closed, 'data-gallery-overlay', 'true').length, 0, '关闭预览要收掉遮罩');
+});
+
+await check('图库：列表按 48 张分页，翻页与每页大小都回到真实请求（第一百二十五轮）', async () => {
+    const calls = [];
+    const listOf = () => calls.filter((call) => call.method === 'GET' && call.url.includes('view=list'));
+    const listWithOffset = () => {
+        const last = listOf()[listOf().length - 1];
+        const limit = Number(galleryParamOf(last, 'limit')) || 48;
+        const offset = Number(galleryParamOf(last, 'offset')) || 0;
+        return { ok: true, total: 120, limit, offset, items: [galleryA, galleryB] };
+    };
+    const { panel, tree } = await openGallery(galleryFetch(calls, { list: listWithOffset }));
+    assert.equal(galleryParamOf(listOf()[0], 'limit'), '48', '默认每页 48 张，不再一次拉 200 张');
+    assert.equal(galleryParamOf(listOf()[0], 'offset'), '0');
+    assert.equal(byProp(tree, 'data-gallery-pager', 'true').length, 1, '超过一页要出现分页条');
+    assert.equal(textsOf(tree).some((text) => text === '1 / 3'), true, '共 120 张 / 每页 48 = 3 页');
+    assert.equal(byProp(tree, 'data-gallery-prev', 'true')[0].props.disabled, true, '第一页不能上一页');
+    byProp(tree, 'data-gallery-next', 'true')[0].props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const afterNext = listOf()[listOf().length - 1];
+    assert.equal(galleryParamOf(afterNext, 'offset'), '48', '下一页按 48 递增，不是整库重拉');
+    const pageTwo = render(panel);
+    assert.equal(textsOf(pageTwo).some((text) => text === '2 / 3'), true);
+    assert.equal(byProp(pageTwo, 'data-gallery-prev', 'true')[0].props.disabled, false);
+    byProp(pageTwo, 'data-gallery-page-size', 'true')[0].props.onChange({ target: { value: '24' } });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const afterSize = listOf()[listOf().length - 1];
+    assert.equal(galleryParamOf(afterSize, 'limit'), '24', '改每页大小要回真实请求');
+    assert.equal(galleryParamOf(afterSize, 'offset'), '0', '改每页大小回第一页');
+});
+
+await check('图库：详情里的「AVIF 转 JPG」走真实 POST，回执写扫描与转换张数（第一百二十五轮）', async () => {
+    const calls = [];
+    const { panel, tree } = await openGallery(galleryFetch(calls, {
+        post: (body) => body.action === 'convert-avif'
+            ? { ok: true, scanned: 5, converted: 4, failed: [], note: '还有 1 张失败并保留 AVIF。' }
+            : { ok: true, item: galleryA },
+    }));
+    byProp(tree, 'data-gallery-item', GALLERY_ID_A)[0].props.onClick();
+    const detail = render(panel);
+    const button = byProp(detail, 'data-gallery-convert-avif', 'true')[0];
+    assert.ok(button, '详情里应有 AVIF 转 JPG 按钮');
+    button.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const posted = calls.filter((call) => call.method === 'POST' && call.body && call.body.action === 'convert-avif');
+    assert.equal(posted.length, 1, '点一次只发一次 convert-avif');
+    const after = render(panel);
+    assert.equal(textsOf(after).some((text) => text.includes('扫描 5 张，转换 4 张')), true, '回执要写真实张数');
+    assert.equal(textsOf(after).some((text) => text.includes('还有 1 张失败')), true, '服务端的失败说明要原样带到面板');
 });
 
 await check('图库：分类筛选与面包屑都回到真实 list 请求，根可点回全部', async () => {
@@ -7917,6 +8692,48 @@ await check('图库：搜索无命中显示空态与「清空搜索」，不把�
     assert.equal(findSearch(tree).props.value, '');
     assert.equal(galleryParamOf(calls[calls.length - 1], 'view'), 'list');
     assert.equal(galleryParamOf(calls[calls.length - 1], 'q'), null);
+});
+
+await check('图库：空库搜索要显示「图库还是空的（0 张）」并给上传入口（第一百二十三轮）', async () => {
+    const calls = [];
+    const emptyBody = {
+        ok: true, query: '巨构', imageId: '', total: 0, limit: 60,
+        library: { total: 0, candidates: 0, filteredOut: 0, queryActive: true, matched: 0 },
+        signals: { lexical: { used: true, note: '词法命中 0 张。' } },
+        activeSignals: ['lexical'], items: [], notes: ['图库是空的（0 张）：先用 add 从工作目录导入图片，再搜。'],
+        reason: 'empty-library',
+    };
+    const { panel, tree: first } = await openGallery(galleryFetch(calls, { search: () => emptyBody }));
+    const findSearch = (tree) => walk(tree).find((n) => n.props && typeof n.props.placeholder === 'string'
+        && n.props.placeholder.startsWith('找图库'));
+    findSearch(first).props.onChange({ target: { value: '巨构' } });
+    let tree = render(panel);
+    findSearch(tree).props.onKeyDown({ key: 'Enter', target: { value: '巨构' } });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    tree = render(panel);
+    assert.equal(byProp(tree, 'data-gallery-empty-kind', 'empty-library').length, 1, '空库要单独标记，不能落到普通无命中');
+    assert.ok(textsOf(tree).some((t) => t.includes('图库还是空的（0 张）')));
+    assert.ok(textsOf(tree).some((t) => t.includes('先上传图片或从工作目录导入')));
+    assert.ok(byProp(tree, 'data-gallery-empty-action', 'upload').length >= 1, '空库要给上传入口');
+    assert.ok(textsOf(tree).some((t) => t.includes('图库 0 张 · 候选 0 · 命中 0')), '状态栏要写出库内 / 候选 / 命中');
+});
+
+await check('图库：筛选把候选排空时说「当前筛选下没有图片」并给清空（第一百二十三轮）', async () => {
+    const calls = [];
+    const noCandidatesBody = {
+        ok: true, query: '', imageId: '', total: 0, limit: 60,
+        library: { total: 3, candidates: 0, filteredOut: 3, queryActive: true, matched: 0 },
+        signals: {}, activeSignals: [], items: [], notes: ['当前筛选下没有候选图片：图库共 3 张，全被标签 / 分类 / 收藏 / 文件夹条件排除了。清掉筛选再搜。'],
+        reason: 'no-candidates',
+    };
+    const { panel, tree: first } = await openGallery(galleryFetch(calls, { search: () => noCandidatesBody }));
+    byProp(first, 'data-gallery-category', '界面参考')[0].props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const tree = render(panel);
+    assert.equal(byProp(tree, 'data-gallery-empty-kind', 'no-candidates').length, 1);
+    assert.ok(textsOf(tree).some((t) => t.includes('当前筛选下没有图片')));
+    assert.ok(textsOf(tree).some((t) => t.includes('图库共 3 张')));
+    assert.ok(byProp(tree, 'data-gallery-empty-action', 'clear').length >= 1, '筛选空态要给清空搜索');
 });
 
 await check('图库：勾选「文字搜索走云端（含向量）」后才带 allowUpload，取消又回本地', async () => {
@@ -8236,7 +9053,12 @@ await check('知识库：AI 入库先预估、暂停后续跑，三次请求同�
                 assert.equal(body.aiEstimate, true, '第一步只预估');
                 return jsonResponse({ ok: true, action: 'kb-upload', result: {
                     action: 'kb-ingest', dryRun: true, path: 'uploads/笔记.txt', chars: 1200,
-                    estimate: { chars: 1200, units: 3, chapters: 1, batches: 2, calls: 2, inputCharsPerCall: 800, maxCalls: 8, overBudget: false, estimatedInputTokens: 1800, estimatedOutputTokens: 240 },
+                    estimate: {
+                        chars: 1200, units: 3, chapters: 1, batches: 2, calls: 2, inputCharsPerCall: 800, maxCalls: 8,
+                        overBudget: false, estimatedInputTokens: 1800, estimatedOutputTokens: 240,
+                        strategy: 'boundary', windows: 4,
+                        price: { known: true, totalUSD: 0.000139, savingsUSD: 0.000027, model: 'DeepSeek V4.1 Flash 1017', provider: 'deepseek' },
+                    },
                     ai: { mode: 'host', calls: 0 }, note: 'AI 未启用：将走确定性切块，不调用模型。',
                 } });
             }
@@ -8281,16 +9103,17 @@ await check('知识库：AI 入库先预估、暂停后续跑，三次请求同�
         input.props.onChange({ target: { files: [Object.assign({ name: '笔记.txt', __body: '一段正文内容' })] } });
         await new Promise((resolve) => setTimeout(resolve, 30));
         tree = render(panel);
-        // 选完文件先给预览卡；勾了 AI 也只是等一句「入库」的明确指令。
+        // 第一百一十六轮：加完文件就预估，用户只需要一次确认。
         assert.equal(byProp(tree, 'data-kb-preview-item', '笔记.txt').length, 1, '先出预览卡');
-        assert.equal(byProp(tree, 'data-kb-estimate', 'true').length, 0, '预览阶段不发预估');
-        assert.equal(bodies.length, 0, '预览阶段不写库、不调模型');
-        byProp(tree, 'data-kb-preview-ingest', '笔记.txt')[0].props.onClick();
-        await new Promise((resolve) => setTimeout(resolve, 30));
-        tree = render(panel);
-        assert.equal(byProp(tree, 'data-kb-estimate', 'true').length, 1, '点「入库」才发预估');
+        assert.equal(byProp(tree, 'data-kb-estimate', 'true').length, 1, '加完文件就出预估卡');
+        assert.equal(bodies.length, 1, '预估只发一次请求');
+        assert.equal(bodies[0].aiEstimate, true, '这一步只预估，不写库');
         const texts = textsOf(tree);
         assert.ok(texts.some((t) => t.includes('调用 2')), '预估要写清调用数');
+        assert.ok(texts.some((t) => t.includes('边界窗口 4 个')), '只切片的预估要写明边界窗口数');
+        assert.equal(byProp(tree, 'data-kb-estimate-price', 'true').length, 1, '要画价格行');
+        assert.ok(texts.some((t) => t.includes('$0.000139') && t.includes('价格来自 models.dev')), '金额与价格来源要写清');
+        assert.ok(texts.some((t) => t.includes('命中前缀缓存可省 $0.000027')), '前缀缓存省下的钱要写清');
         assert.ok(texts.some((t) => t.includes('未写入任何内容')), '预估不落库要明说');
         const start = byProp(tree, 'data-kb-estimate-start', 'true')[0];
         assert.ok(start, '预估后要有「开始入库」');
@@ -8367,11 +9190,11 @@ await check('知识库：kb-upload 返回 HTTP 200 但 ok:false 时按失败处�
         await new Promise((resolve) => setTimeout(resolve, 30));
         tree = render(panel);
         assert.equal(byProp(tree, 'data-kb-preview-item', '笔记.txt').length, 1, '先出预览卡');
-        assert.equal(posts.length, 0, '预览不是入库请求');
+        assert.equal(posts.length, 1, '加完文件就发一次预估');
         byProp(tree, 'data-kb-preview-ingest', '笔记.txt')[0].props.onClick();
         await new Promise((resolve) => setTimeout(resolve, 30));
         tree = render(panel);
-        assert.equal(posts.length, 1, '预估要真的发一次请求');
+        assert.equal(posts.length, 2, '卡上点「入库」会再试一次预估');
         assert.equal(byProp(tree, 'data-kb-estimate', 'true').length, 0, '业务失败不能画出一张「可开始入库」的预估卡');
         assert.ok(textsOf(tree).some((t) => t.includes('预估失败') && t.includes('AI 模型不可用')), '失败原因要原样显示');
     } finally {
@@ -8964,11 +9787,9 @@ await check('知识库：预览 / 预估 / 入库锁定同一目标文件夹；A
         await new Promise((resolve) => setTimeout(resolve, 30));
         tree = render(panel);
         byProp(tree, 'data-kb-ai-toggle', 'true')[0].props.onChange({ target: { checked: true } });
-        tree = render(panel);
-        byProp(tree, 'data-kb-preview-ingest', '笔记.txt')[0].props.onClick();
         await new Promise((resolve) => setTimeout(resolve, 30));
         tree = render(panel);
-        assert.equal(ingests.length, 1, '点入库只发一次预估');
+        assert.equal(ingests.length, 1, '勾上 AI 就自动预估一次');
         assert.equal(ingests[0].aiEstimate, true);
         assert.equal(ingests[0].folder, '来源', '预估不能读当前目录');
         assert.equal(byProp(tree, 'data-kb-estimate-folder', '来源').length, 1, '预估卡要写目标文件夹');
@@ -8991,6 +9812,60 @@ await check('知识库：预览 / 预估 / 入库锁定同一目标文件夹；A
         assert.ok(texts.includes('错误 1 条'), '错误只报条数');
         assert.ok(texts.includes('说明：部分批次已降级'), '服务端说明要附上');
         assert.equal(texts.includes('RAW_SECRET_BODY'), false, '模型端点原文不能上屏');
+    } finally {
+        restore();
+    }
+});
+
+await check('知识库：预估超预算时开始按钮直接禁用，不再先识别/抽正文才被拒（第一百一十七轮）', async () => {
+    const snapshot = kbAiSnapshot();
+    const posts = [];
+    const fetchImpl = (url, init) => {
+        const text = String(url);
+        if (text.includes('/office-memory/snapshot')) return jsonResponse(snapshot);
+        if (text.includes('/office-memory/llm-models')) return jsonResponse({ ok: true, providers: [], error: '' });
+        if (text.includes('/office-memory/kb-upload')) {
+            const body = JSON.parse(String((init && init.body) || '{}'));
+            if (body.preview === true) {
+                return jsonResponse({ ok: true, action: 'kb-preview', result: {
+                    action: 'kb-preview', kind: 'text', name: '大书.txt', ext: '.txt', bytes: 18,
+                    chars: 1200, chunks: 3, head: '一段正文', truncated: false, images: 0, note: '',
+                } });
+            }
+            posts.push(body);
+            return jsonResponse({ ok: true, action: 'kb-upload', result: {
+                action: 'kb-ingest', dryRun: true, folder: body.folder, chars: 1200,
+                estimate: {
+                    strategy: 'groups', units: 5000, batches: 500, calls: 500, maxCalls: 400,
+                    estimatedInputTokens: 600000, estimatedOutputTokens: 60000, overBudget: true,
+                },
+                ai: { mode: 'host', available: true, calls: 0 },
+                note: '确认后才会写入。',
+            } });
+        }
+        return jsonResponse(snapshot);
+    };
+    const restore = kbFileReaderFake();
+    try {
+        const { panel } = await openKbAiPanel({ fetch: fetchImpl, remote: kbCatalogRemote() });
+        let tree = render(panel);
+        byProp(tree, 'data-kb-ai-toggle', 'true')[0].props.onChange({ target: { checked: true } });
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        tree = render(panel);
+        byProp(tree, 'data-kb-upload-input', 'true')[0].props.onChange({ target: { files: [{ name: '大书.txt', __body: '一段正文' }] } });
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        tree = render(panel);
+        assert.equal(posts.length, 1, '加完文件要自动预估一次');
+        assert.equal(posts[0].aiEstimate, true);
+        const start = byProp(tree, 'data-kb-estimate-start', 'true')[0];
+        assert.equal(start.props.disabled, true, '超预算时开始按钮必须禁用（否则会先识别再被拒）');
+        assert.equal(textsOf(tree).join('\n').includes('超出预算'), true, '要写明超出预算');
+        assert.equal(byProp(tree, 'data-kb-estimate-over-budget', 'true').length, 1);
+        assert.equal(textsOf(tree).join('\n').includes('总调用上限'), true, '要告诉用户改哪个开关');
+        // 禁用后即使被程序点一次，也不该发出真实入库。
+        if (typeof start.props.onClick === 'function') start.props.onClick();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.equal(posts.length, 1, '超预算的确认不能触发真实入库');
     } finally {
         restore();
     }
@@ -9059,7 +9934,8 @@ await check('知识库：模型入库按 NDJSON 流画进度条，完成后清�
         assert.ok(bar, '模型入库时应画出进度条');
         assert.ok(finalRequest, '应已发出真实入库请求');
         assert.equal(bar.props.role, 'progressbar');
-        assert.equal(bar.props['aria-valuenow'], 65, '1/2 批大约是 30% 起的 65%');
+        assert.equal(bar.props['aria-valuenow'], 60, '1/2 批是整体进度的 60%（24% 起步 + 72% × 0.5）');
+        assert.ok(textsOf(bar).some((t) => t.includes('整体 60%')), '标签也要写出同一个整体百分比');
         const barText = textsOf(bar).join(' ');
         assert.match(barText, /模型 1\/2 批/);
         assert.match(barText, /已调用 1 次/);
@@ -9446,10 +10322,7 @@ await check('知识库：预估通道不可用时显示诊断并禁用开始入�
         byProp(tree, 'data-kb-upload-input', 'true')[0].props.onChange({ target: { files: [{ name: '笔记.txt', __body: '一段正文' }] } });
         await new Promise((resolve) => setTimeout(resolve, 30));
         tree = render(panel);
-        byProp(tree, 'data-kb-preview-ingest', '笔记.txt')[0].props.onClick();
-        await new Promise((resolve) => setTimeout(resolve, 30));
-        tree = render(panel);
-        assert.equal(byProp(tree, 'data-kb-estimate', 'true').length, 1, '预估卡要出来');
+        assert.equal(byProp(tree, 'data-kb-estimate', 'true').length, 1, '加完文件就出预估卡');
         assert.equal(byProp(tree, 'data-kb-estimate-unavailable', 'true').length, 1, '不可用要有诊断');
         const texts = textsOf(tree).join('\n');
         assert.ok(texts.includes(reason), '诊断要带服务端 reason');
@@ -9506,9 +10379,6 @@ await check('知识库：预估 duplicate 时允许 0 次模型调用的清单�
         byProp(tree, 'data-kb-ai-toggle', 'true')[0].props.onChange({ target: { checked: true } });
         tree = render(panel);
         byProp(tree, 'data-kb-upload-input', 'true')[0].props.onChange({ target: { files: [{ name: '笔记.txt', __body: '一段正文' }] } });
-        await new Promise((resolve) => setTimeout(resolve, 30));
-        tree = render(panel);
-        byProp(tree, 'data-kb-preview-ingest', '笔记.txt')[0].props.onClick();
         await new Promise((resolve) => setTimeout(resolve, 30));
         tree = render(panel);
         assert.equal(byProp(tree, 'data-kb-estimate-duplicate', 'true').length, 1, 'duplicate 要有诊断');
@@ -9578,9 +10448,6 @@ await check('知识库：预估捕获模型，之后换模型不影响入库与�
         byProp(tree, 'data-kb-ai-toggle', 'true')[0].props.onChange({ target: { checked: true } });
         tree = render(panel);
         byProp(tree, 'data-kb-upload-input', 'true')[0].props.onChange({ target: { files: [{ name: '笔记.txt', __body: '一段正文' }] } });
-        await new Promise((resolve) => setTimeout(resolve, 30));
-        tree = render(panel);
-        byProp(tree, 'data-kb-preview-ingest', '笔记.txt')[0].props.onClick();
         await new Promise((resolve) => setTimeout(resolve, 30));
         tree = render(panel);
         assert.equal(ingests[0].aiModel, 'p/m1', '预估用当时选中的模型');
@@ -9667,9 +10534,7 @@ await check('知识库：暂停期间预览卡不能重启、显式取消后才�
         byProp(tree, 'data-kb-upload-input', 'true')[0].props.onChange({ target: { files: [{ name: '笔记.txt', __body: '一段正文' }] } });
         await new Promise((resolve) => setTimeout(resolve, 30));
         tree = render(panel);
-        byProp(tree, 'data-kb-preview-ingest', '笔记.txt')[0].props.onClick();
-        await new Promise((resolve) => setTimeout(resolve, 30));
-        tree = render(panel);
+        // 加完文件就已经有预估卡：直接确认，不用再点一次预览卡。
         byProp(tree, 'data-kb-estimate-start', 'true')[0].props.onClick();
         await new Promise((resolve) => setTimeout(resolve, 30));
         tree = render(panel);

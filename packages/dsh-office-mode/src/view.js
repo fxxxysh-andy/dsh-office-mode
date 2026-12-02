@@ -32,7 +32,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { readdirSync, statSync } from 'node:fs';
+import { createWriteStream, readdirSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -41,7 +41,7 @@ import { KB_SEARCH_LIMIT, KB_TIERS, kbFolderInScope, kbFolderTree, normalizeKbFo
 import { mergeKbFolders, readKbFolders } from './kb-folders.js';
 import { modelStatus, startModelDownload } from './kb-model.js';
 import { kbLlmReady, listHostModels } from './kb-llm.js';
-import { createGallery, createPillowThumbnailer, galleryRootDir } from './gallery.js';
+import { createGallery, createGalleryThumbnailer, galleryRootDir } from './gallery.js';
 import { createGalleryHandler, GALLERY_PATH } from './gallery-routes.js';
 import { assetSecurityHeaders, readSafeAsset } from './image-asset.js';
 import { ocrDocument, ocrResultText, officialOcrEndpointOf, OCR_PURPOSES, OCR_SUPPORTED_EXTENSIONS } from './ocr.js';
@@ -58,6 +58,26 @@ export const MODEL_DOWNLOAD_PATH = '/office-memory/model-download';
 /** 目录浏览 / 知识库上传（2026-11-19）：不依赖宿主桌面桥，Web 也能选目录、拖文件。 */
 export const FS_LIST_PATH = '/office-memory/fs-list';
 export const KB_UPLOAD_PATH = '/office-memory/kb-upload';
+/**
+ * 大文件分片暂存（第一百一十三轮）：原始字节上传，不套 JSON/base64。
+ *
+ * 80 MB 的 PDF 如果先 base64 再塞进 JSON，传输量 107 MB、解析时再翻一倍内存，
+ * 任何一条上限都先炸。这里直接收 application/pdf 原始体，服务端落私有暂存目录
+ * 再按页拆分；分片正文留在服务端，客户端只拿元数据。
+ */
+export const KB_STAGE_PATH = '/office-memory/kb-stage';
+/** 取一份暂存分片（base64）：只给「识别文字」用，一次一片。 */
+export const KB_STAGE_PART_PATH = '/office-memory/kb-stage-part';
+/** 丢弃一份暂存（用户取消、或入库完不再需要）。 */
+export const KB_STAGE_DROP_PATH = '/office-memory/kb-stage-drop';
+/**
+ * 原始字节上传的上限：256 MiB。
+ *
+ * 与 kbPreview 的 24 MB「JSON 内容通道」上限是两件事：那条上限防的是 base64 + JSON
+ * 的内存翻倍，这条走原始体、内存里只有一份 Buffer。真正的「能不能拆」由服务端
+ * 的 pdfSplit 决定（页数、加密、PyMuPDF），不在这里用体积一刀切。
+ */
+const KB_STAGE_BODY_LIMIT = 256 * 1024 * 1024;
 /** 宿主已配置模型清单（只读）：给上传工具栏的模型选择器用，不返回任何 Key。 */
 export const LLM_MODELS_PATH = '/office-memory/llm-models';
 export const OCR_PATH = '/office-memory/ocr';
@@ -78,7 +98,7 @@ const OCR_BODY_LIMIT = Math.ceil(OCR_DATA_MAX_BYTES / 3) * 4 + 1024 * 1024;
  * 请求体上限若还停在 12 MB，这类文件根本到不了拆分逻辑，只会先吃一个 413。
  * 真正的 8 MB 入库上限仍在 kbUpload / kbPreview 里逐类型校验，这里只放宽传输层。
  */
-const KB_UPLOAD_BODY_LIMIT = OCR_BODY_LIMIT;
+export const KB_UPLOAD_BODY_LIMIT = OCR_BODY_LIMIT;
 /** 知识库图片资产：只服务 kbDir/assets/ 下的图片，供块正文里的 Markdown 图片引用。 */
 export const KB_ASSET_PATH = '/office-memory/kb-asset';
 /** 图库端点前缀：列表 / 搜索 / 上传 / 标签 / 描述 / 索引共用一条前缀（gallery-routes.js）。 */
@@ -542,7 +562,7 @@ function archiveWarningsOf(store) {
     return out;
 }
 
-export async function buildSnapshot({ root, memory = {}, query = '', label = '', origin = '', kbQuery = '', kbFolder = '', kbRecursive = false, kbOffset = 0, kbLimit = VIEW_LIMITS.kb, kbSort = 'name', kbSortDir = 'asc', kbDoc = '', kbChunk = '', kbRelated = '', kbSummaries = false, kbSummariesOffset = 0, kbSummariesLimit = 10 } = {}) {
+export async function buildSnapshot({ root, memory = {}, query = '', label = '', origin = '', kbQuery = '', kbFolder = '', kbRecursive = false, kbOffset = 0, kbLimit = VIEW_LIMITS.kb, kbSort = 'name', kbSortDir = 'asc', kbDoc = '', kbChunk = '', kbRelated = '', kbSummaries = false, kbSummariesOffset = 0, kbSummariesLimit = 10, kbStats = false } = {}) {
     const instance = createMemory({ root, memory });
     const terms = termsOf(query);
     // 只认两个值：其余（拼错、旧客户端、空串）一律当「全部」，不悄悄变成空列表。
@@ -770,6 +790,18 @@ export async function buildSnapshot({ root, memory = {}, query = '', label = '',
         }
     }
 
+    // 向量覆盖（第一百一十九轮）：「补向量（N 块）」按钮上的数字。按需打开 SQLite——
+    // 普通浏览不该因为面板上有个按钮就每次都开一次库（打开会写 meta / WAL）。
+    let kbEmbedding = null;
+    let kbEmbeddingError = '';
+    if (kbStats === true) {
+        try {
+            kbEmbedding = await instance.kbEmbeddingStats();
+        } catch (error) {
+            kbEmbeddingError = '读取向量覆盖失败：' + (error?.message ?? error);
+        }
+    }
+
     // 两层热记忆的「正文体积」，口径与 memory.js 的 targetUsage 一致
     // （每条 content 的字节数 + 分隔符）—— 面板上的占用与下沉阈值必须是同一把尺子，
     // 否则「显示还有空间」和「实际已经开始下沉」会同时成立。
@@ -898,6 +930,8 @@ export async function buildSnapshot({ root, memory = {}, query = '', label = '',
         kbSummaries: kbSummariesInfo,
         kbSummariesPage,
         kbSummariesError,
+        kbEmbedding,
+        kbEmbeddingError,
         hot,
         ledger,
         archive,
@@ -1440,6 +1474,126 @@ export function readJsonBody(req, limit = 512 * 1024, options = {}) {
     });
 }
 
+/**
+ * 读原始请求体（第一百一十三轮）：与 readJsonBody 同一套超限纪律，只是不转字符串。
+ *
+ * 大文件走这条：base64 会先涨 1/3，JSON.parse 再翻一倍内存；原始 Buffer 只占一份。
+ * 超过 limit 时先刷 413，再交给调用方的 closeOverflowBody 有界关闭 —— 与 JSON 端点
+ * 一样，不能直接 destroy，否则浏览器只看到连接重置。
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @param {number} [limit]
+ * @param {{drainOverflow?: boolean, drainCap?: number}} [options]
+ * @returns {Promise<Buffer>}
+ */
+export function readRawBody(req, limit = 512 * 1024, options = {}) {
+    const drainOverflow = options.drainOverflow === true;
+    const drainCap = Number.isFinite(Number(options.drainCap)) && Number(options.drainCap) > limit
+        ? Number(options.drainCap)
+        : limit * 2;
+    return new Promise((settle, fail) => {
+        let size = 0;
+        let over = false;
+        const chunks = [];
+        req.on('data', (chunk) => {
+            if (over) {
+                if (!drainOverflow) return;
+                size += chunk.length;
+                if (size > drainCap) { try { req.pause(); } catch { /* 已经断开 */ } }
+                return;
+            }
+            size += chunk.length;
+            if (size > limit) {
+                over = true;
+                chunks.length = 0;
+                const error = new Error(`请求体超过 ${limit} 字节。`);
+                error.status = 413;
+                error.code = 'body_too_large';
+                error.limit = limit;
+                fail(error);
+                if (!drainOverflow) { try { req.destroy(); } catch { /* 已经断开 */ } return; }
+                try { req.resume(); } catch { /* 已经断开 */ }
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => { if (!over) settle(Buffer.concat(chunks)); });
+        req.on('error', (error) => { if (!over) fail(error); });
+    });
+}
+
+/**
+ * 把原始请求体直接流到磁盘（第一百二十九轮）：56 MB 的 PDF 不再先堆成一个 Buffer。
+ *
+ * 与 readRawBody 同一套超限纪律：超过 limit 立刻 413、清掉半截文件，再交给
+ * closeOverflowBody 有界关闭。写入走流式背压，上传期间内存里只有当前一块。
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @param {string} filePath
+ * @param {number} [limit]
+ * @param {{drainOverflow?: boolean, drainCap?: number}} [options]
+ * @returns {Promise<{path: string, size: number}>}
+ */
+export function readRawBodyToFile(req, filePath, limit = 512 * 1024, options = {}) {
+    const drainOverflow = options.drainOverflow === true;
+    const drainCap = Number.isFinite(Number(options.drainCap)) && Number(options.drainCap) > limit
+        ? Number(options.drainCap)
+        : limit * 2;
+    return new Promise((settle, fail) => {
+        const out = createWriteStream(filePath, { mode: 0o600 });
+        let size = 0;
+        let over = false;
+        let done = false;
+        const discard = () => {
+            out.destroy();
+            rm(filePath, { force: true }).catch(() => {});
+        };
+        const failOnce = (error) => {
+            if (done) return;
+            done = true;
+            discard();
+            fail(error);
+        };
+        req.on('data', (chunk) => {
+            if (over) {
+                if (!drainOverflow) return;
+                size += chunk.length;
+                if (size > drainCap) { try { req.pause(); } catch { /* 已经断开 */ } }
+                return;
+            }
+            size += chunk.length;
+            if (size > limit) {
+                over = true;
+                const error = new Error(`请求体超过 ${limit} 字节。`);
+                error.status = 413;
+                error.code = 'body_too_large';
+                error.limit = limit;
+                failOnce(error);
+                if (!drainOverflow) { try { req.destroy(); } catch { /* 已经断开 */ } return; }
+                try { req.resume(); } catch { /* 已经断开 */ }
+                return;
+            }
+            if (!out.write(chunk)) {
+                try { req.pause(); } catch { /* 已经断开 */ }
+            }
+        });
+        out.on('drain', () => {
+            try { req.resume(); } catch { /* 已经断开 */ }
+        });
+        out.on('error', failOnce);
+        req.on('end', () => {
+            if (over || done) return;
+            out.end(() => {
+                if (done) return;
+                done = true;
+                settle({ path: filePath, size });
+            });
+        });
+        req.on('error', failOnce);
+        req.on('aborted', () => failOnce(new Error('上传连接已断开。')));
+    });
+}
+
 export function sendJson(res, status, payload, headers = {}) {
     const body = `${JSON.stringify(payload)}\n`;
     res.writeHead(status, {
@@ -1557,6 +1711,14 @@ async function handleMemoryMutateRoute(req, res, ctx, memoryOf) {
             }
         } else if (action === 'kb-summarize') {
             result = await instance.kbSummarize({ title: payload.title, text: payload.text, chunkIds: payload.chunkIds, docId: payload.docId });
+        } else if (action === 'kb-compare') {
+            // 读类动作，放在写入口只是复用同一套 POST/CSRF/信任根校验（与 kb-update 这类一样，
+            // 名字是历史包袱）。两个块各取一次正文，再算词法 Jaccard 与向量余弦。
+            result = await instance.kbCompare({ a: payload.a, b: payload.b });
+        } else if (action === 'kb-embed') {
+            // 也是「写类」：会把向量写进索引。path 为空 = 全库补，limit 是一次最多补多少块
+            // （本机推理一批几十块就几秒，限制一批的量让界面上的数字能持续动）。
+            result = await instance.kbEmbed({ path: payload.path, limit: payload.limit });
         } else {
             sendJson(res, 400, { ok: false, error: '不认识的面板动作：' + action });
             return;
@@ -1765,6 +1927,39 @@ function ocrFailureStatus(error) {
  * 官方契约（api-docs.deepseek.com/zh-cn/api/ocr）：POST /v1/tools/ocr，multipart 只有
  * file + purpose 两个字段。端点、校验与错误翻译都在 ocr.js，这里只做 HTTP 边界。
  */
+async function resolveOcrCredential(req, ocr, resolveHostOcrCredential) {
+    // Key 的优先级：设置里的 ocr.apiKey（含它折叠进来的环境变量值）永远第一；
+    // 只有它为空、设置显式打开复用、且这次请求是本机浏览器直连时，才向宿主
+    // 官方供应商借一次。自定义 baseURL / 非本机请求连 resolver 都不调用。
+    let apiKey = String(ocr.apiKey ?? '').trim();
+    let apiKeySource = '';
+    let hostProviderHint = false;
+    let reuseHint = '';
+    if (apiKey !== '') return { apiKey, apiKeySource, hostProviderHint, reuseHint };
+    const gate = officialReuseGate({
+        enabled: ocr.reuseOfficialProvider === true,
+        officialEndpoint: officialOcrEndpointOf(ocr.baseURL) !== undefined,
+        req,
+    });
+    if (!gate.ok) {
+        reuseHint = gate.reason;
+    } else if (typeof resolveHostOcrCredential === 'function') {
+        let host;
+        try {
+            host = await resolveHostOcrCredential({ baseURL: ocr.baseURL });
+        } catch {
+            host = undefined;
+        }
+        if (host?.ok === true && typeof host.apiKey === 'string' && host.apiKey.trim() !== '') {
+            apiKey = host.apiKey.trim();
+            apiKeySource = 'official-provider';
+        } else if (host?.eligible === true) {
+            hostProviderHint = true;
+        }
+    }
+    return { apiKey, apiKeySource, hostProviderHint, reuseHint };
+}
+
 async function handleOcrRoute(req, res, ctx, memoryOf, configOf, resolveHostOcrCredential) {
     if (String(req.method ?? '').toUpperCase() !== 'POST') {
         sendJson(res, 405, { ok: false, error: '这个端点只支持 POST。' });
@@ -1905,39 +2100,7 @@ async function handleOcrRoute(req, res, ctx, memoryOf, configOf, resolveHostOcrC
             }
             ocrFile = realTarget;
         }
-        // Key 的优先级：设置里的 ocr.apiKey（含它折叠进来的环境变量值）永远第一；
-        // 只有它为空、设置显式打开复用、且这次请求是本机浏览器直连时，才向宿主
-        // 官方供应商借一次。自定义 baseURL / 非本机请求连 resolver 都不调用。
-        let apiKey = String(ocr.apiKey ?? '').trim();
-        let apiKeySource = '';
-        let hostProviderHint = false;
-        let reuseHint = '';
-        if (apiKey === '') {
-            const gate = officialReuseGate({
-                enabled: ocr.reuseOfficialProvider === true,
-                officialEndpoint: officialOcrEndpointOf(ocr.baseURL) !== undefined,
-                req,
-            });
-            if (!gate.ok) {
-                // 不暴露供应商是否存在：只说明这次为什么没有借。
-                reuseHint = gate.reason;
-            } else if (typeof resolveHostOcrCredential === 'function') {
-                let host;
-                try {
-                    host = await resolveHostOcrCredential({ baseURL: ocr.baseURL });
-                } catch {
-                    // 借 Key 失败只是一个本地缺 Key 的原因，不能把异常文字带回 HTTP 层。
-                    host = undefined;
-                }
-                if (host?.ok === true && typeof host.apiKey === 'string' && host.apiKey.trim() !== '') {
-                    apiKey = host.apiKey.trim();
-                    apiKeySource = 'official-provider';
-                } else if (host?.eligible === true) {
-                    // 官方供应商行在、只是 Key 没取到：缺 Key 文案才提 Models。
-                    hostProviderHint = true;
-                }
-            }
-        }
+        const { apiKey, apiKeySource, hostProviderHint, reuseHint } = await resolveOcrCredential(req, ocr, resolveHostOcrCredential);
         const result = await ocrDocument({
             filePath: ocrFile,
             purpose: purpose === '' ? ocr.purpose : purpose,
@@ -2058,7 +2221,7 @@ function listRoots() {
 }
 
 /** 上传入库：POST JSON { name, folder, data(base64), tier? }，服务端只落切片与图片。 */
-async function handleKbUploadRoute(req, res, ctx, memoryOf) {
+async function handleKbUploadRoute(req, res, ctx, memoryOf, configOf, resolveHostOcrCredential) {
     let streamMode = false;
     let streamStarted = false;
     const writeStreamEvent = (event) => {
@@ -2129,15 +2292,25 @@ async function handleKbUploadRoute(req, res, ctx, memoryOf) {
         // 两条通道（第一百零一轮）：`data` 是二进制（base64），`text` 是**现成正文**。
         // OCR 结果走 `text`：二进制已经被识别过一遍，再传一次慢且可能超限；正文写入
         // 「源文件自己的那一份文档」，并带上 ocr 标记与旧笔记替换。
+        // 第三条通道（第一百一十三轮）：大文件分片。内容已经在服务端暂存目录里，
+        // 这里只带 { token, index }；不再重传字节，也不套 base64。
+        const stageReq = payload?.stage !== null && typeof payload?.stage === 'object' && typeof payload.stage?.token === 'string'
+            ? {
+                token: asText(payload.stage.token),
+                index: Number.isFinite(Number(payload.stage.index)) ? Number(payload.stage.index) : 0,
+                // merge=true：把整份暂存按页合并成一条文档（第一百一十五轮）。
+                merge: payload.stage.merge === true,
+            }
+            : null;
         const encoded = typeof payload?.data === 'string' ? payload.data : '';
         const encodedText = typeof payload?.text === 'string' ? payload.text : '';
-        if (encoded === '' && encodedText === '') {
-            sendJson(res, 400, { ok: false, error: '请求体要带文件内容 data（base64）或正文 text（base64）。' });
+        if (encoded === '' && encodedText === '' && stageReq === null) {
+            sendJson(res, 400, { ok: false, error: '请求体要带文件内容 data（base64）、正文 text（base64），或分片 stage（{token,index}）。' });
             return;
         }
         const textBody = encodedText === '' ? null : Buffer.from(encodedText, 'base64').toString('utf8');
         const data = encoded === '' ? null : Buffer.from(encoded, 'base64');
-        if (textBody === null && (data === null || data.length === 0)) {
+        if (stageReq === null && textBody === null && (data === null || data.length === 0)) {
             sendJson(res, 400, { ok: false, error: '文件内容是空的。' });
             return;
         }
@@ -2161,13 +2334,53 @@ async function handleKbUploadRoute(req, res, ctx, memoryOf) {
             return;
         }
         streamMode = payload?.stream === true;
+        // 一键入库（第一百一十六轮）：ocr='auto' 表示「哪些页没有文本层就识别哪些页」。
+        // 识别发生在服务端暂存分片上，客户端不必再逐片点「识别文字」、也不必把字节搬回来。
+        // Key 与 OCR 路由共用同一套解析：设置里的 Key > 宿主官方供应商（仅本机请求）。
+        const wantOcr = payload?.ocr === 'auto' || payload?.ocr === true;
+        let ocrRunner = null;
+        if (wantOcr) {
+            const config = (typeof configOf === 'function' ? configOf() : {}) ?? {};
+            const ocrCfg = config.ocr ?? {};
+            if (ocrCfg.enabled !== false) {
+                const credential = await resolveOcrCredential(req, ocrCfg, resolveHostOcrCredential);
+                ocrRunner = async ({ path: filePath, name: label }) => {
+                    const out = await ocrDocument({
+                        filePath,
+                        purpose: String(ocrCfg.purpose ?? ''),
+                        baseURL: ocrCfg.baseURL,
+                        apiKey: credential.apiKey,
+                        apiKeySource: credential.apiKeySource,
+                        hostProviderHint: credential.hostProviderHint,
+                        reuseHint: credential.reuseHint,
+                        apiKeyEnv: ocrCfg.apiKeyEnv,
+                        timeoutMs: ocrCfg.timeoutMs,
+                    });
+                    const pages = Array.isArray(out.pages) ? out.pages : [];
+                    const truncatedPages = pages
+                        .filter((page) => page && typeof page === 'object'
+                            && typeof page.finishReason === 'string' && page.finishReason !== ''
+                            && page.finishReason !== 'stop')
+                        .map((page) => Number(page.index) || 0);
+                    return {
+                        text: ocrResultText(out),
+                        pageCount: Number(out.pageCount) || pages.length || 0,
+                        truncatedPages,
+                        name: label,
+                    };
+                };
+            }
+        }
         const result = await instance.kbUpload({
             name,
             folder: asText(payload?.folder),
             tier: asText(payload?.tier),
             data,
             text: textBody,
-            ocr: payload?.ocr === true,
+            stage: stageReq,
+            // 保留调用方语义：'auto' 是「缺文本层才识别」，true 是「正文来自识别」。
+            ocr: payload?.ocr === 'auto' ? 'auto' : (payload?.ocr === true),
+            ocrRunner,
             ai: payload?.ai === true,
             aiModel: asText(payload?.aiModel),
             aiChunking: typeof payload?.aiChunking === 'boolean' ? payload.aiChunking : null,
@@ -2194,6 +2407,128 @@ async function handleKbUploadRoute(req, res, ctx, memoryOf) {
 }
 
 /**
+ * 大文件分片暂存（第一百一十三轮）：原始字节上传 → 服务端按页拆分 → 分片留在私有暂存。
+ *
+ * 与 kb-upload 的分工：这个端点只回答「拆成几份、每份大概是什么」，不写入知识库；
+ * 入库仍走 kb-upload 的 stage 分支（按 token + index 取回分片，不再重传内容）。
+ */
+async function handleKbStageRoute(req, res, ctx, memoryOf) {
+    if (String(req.method ?? '').toUpperCase() !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '这个端点只支持 POST。' });
+        return;
+    }
+    try {
+        const url = new URL(String(req.url ?? '/'), 'http://127.0.0.1');
+        const memory = memoryOf() ?? {};
+        const trust = await trustedRootFor(ctx, url.searchParams.get('cwd'), memory);
+        if (!trust.ok) {
+            sendJson(res, trust.status, { ok: false, error: trust.error });
+            return;
+        }
+        if (memory.enabled === false) {
+            sendJson(res, 403, { ok: false, error: '记忆已在设置里关掉。' });
+            return;
+        }
+        const contentType = String(req.headers?.['content-type'] ?? '').toLowerCase();
+        if (contentType.includes('application/json') || contentType.includes('multipart/')) {
+            sendJson(res, 415, { ok: false, error: '这个端点收原始字节（application/pdf 或 application/octet-stream），不是 JSON / 表单。' });
+            return;
+        }
+        const name = asText(url.searchParams.get('name'));
+        if (name === '') {
+            sendJson(res, 400, { ok: false, error: '请求要带文件名 name（查询参数）。' });
+            return;
+        }
+        let tempDir = null;
+        try {
+            tempDir = await mkdtemp(join(tmpdir(), 'dsh-kb-upload-'));
+            const tempPath = join(tempDir, 'source.pdf');
+            let saved;
+            try {
+                saved = await readRawBodyToFile(req, tempPath, KB_STAGE_BODY_LIMIT, {
+                    drainOverflow: true,
+                    drainCap: KB_STAGE_BODY_LIMIT + 4 * 1024 * 1024,
+                });
+            } catch (error) {
+                if (error?.status === 413) {
+                    sendJson(res, 413, {
+                        ok: false,
+                        code: 'body_too_large',
+                        error: '文件超过分片上传上限 ' + KB_STAGE_BODY_LIMIT + ' 字节：请先压小或按章拆开。',
+                        retryable: false,
+                    });
+                    closeOverflowBody(req);
+                    return;
+                }
+                sendJson(res, 400, { ok: false, error: '读取上传内容失败：' + (error?.message ?? error) });
+                return;
+            }
+            if (!saved || saved.size === 0) {
+                sendJson(res, 400, { ok: false, error: '上传内容是空的。' });
+                return;
+            }
+            const instance = createMemory({ root: trust.root, memory, llm: ctx?.get?.('llm') ?? null });
+            const result = await instance.kbStageFromFile({ name, path: tempPath });
+            sendJson(res, 200, { ok: true, action: 'kb-stage', result });
+        } finally {
+            if (tempDir !== null) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+        }
+    } catch (error) {
+        sendJson(res, 200, { ok: false, error: '暂存失败：' + (error?.message ?? error) });
+    }
+}
+
+/**
+ * 暂存分片的取用与丢弃（第一百一十三轮）：只认服务端发的 token，不接受路径。
+ */
+async function handleKbStagePartRoute(req, res, ctx, memoryOf) {
+    if (String(req.method ?? '').toUpperCase() !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '这个端点只支持 POST。' });
+        return;
+    }
+    if (!String(req.headers?.['content-type'] ?? '').includes('application/json')) {
+        sendJson(res, 415, { ok: false, error: 'POST 要用 application/json。' });
+        return;
+    }
+    try {
+        const url = new URL(String(req.url ?? '/'), 'http://127.0.0.1');
+        const memory = memoryOf() ?? {};
+        const trust = await trustedRootFor(ctx, url.searchParams.get('cwd'), memory);
+        if (!trust.ok) {
+            sendJson(res, trust.status, { ok: false, error: trust.error });
+            return;
+        }
+        if (memory.enabled === false) {
+            sendJson(res, 403, { ok: false, error: '记忆已在设置里关掉。' });
+            return;
+        }
+        let payload = null;
+        try {
+            payload = JSON.parse(await readJsonBody(req));
+        } catch (error) {
+            sendJson(res, 400, { ok: false, error: '请求体不是 JSON：' + (error?.message ?? error) });
+            return;
+        }
+        const token = asText(payload?.token);
+        if (token === '') {
+            sendJson(res, 400, { ok: false, error: '请求体要带 token。' });
+            return;
+        }
+        const instance = createMemory({ root: trust.root, memory });
+        // 单独丢弃路径（KB_STAGE_DROP_PATH）复用同一个处理器：有体里的 drop 标记，或路径本身就是丢弃。
+        const dropOnly = payload?.drop === true || url.pathname === KB_STAGE_DROP_PATH;
+        if (dropOnly) {
+            sendJson(res, 200, { ok: true, action: 'kb-stage-drop', result: await instance.kbStageDrop({ token }) });
+            return;
+        }
+        const index = Number.isFinite(payload?.index) ? Number(payload.index) : Number.parseInt(String(payload?.index ?? '0'), 10);
+        const result = await instance.kbStagePart({ token, index: Number.isFinite(index) ? index : 0 });
+        sendJson(res, 200, { ok: true, action: 'kb-stage-part', result });
+    } catch (error) {
+        sendJson(res, 200, { ok: false, error: '读取暂存分片失败：' + (error?.message ?? error) });
+    }
+}
+/**
  * 注册记忆面板的路由：浏览快照、整包导出与写入。
  *
  * @param {object} ctx 插件上下文（需要 ctx.webServer；另外按需读
@@ -2217,7 +2552,7 @@ function galleryInstanceFor(trustRoot, memoryConfig, config) {
         cwd: trustRoot === '' ? dirname(root) : trustRoot,
         roots: [trustRoot, kbDir, root].filter((value) => typeof value === 'string' && value !== ''),
         config: galleryConfig,
-        thumbnailer: createPillowThumbnailer(),
+        thumbnailer: createGalleryThumbnailer(),
     });
     if (galleryInstances.size >= MAX_GALLERY_INSTANCES) galleryInstances.clear();
     galleryInstances.set(key, instance);
@@ -2262,6 +2597,7 @@ export function registerMemoryView(ctx, { getMemory, getConfig, resolveHostOcrCr
                     const kbSummaries = url.searchParams.get('kbsummaries') === '1';
                     const kbSummariesOffset = parseNumber(url.searchParams.get('kbsummariesoffset'), 0);
                     const kbSummariesLimit = parseNumber(url.searchParams.get('kbsummarieslimit'), 10);
+                    const kbStats = url.searchParams.get('kbstats') === '1';
 
                     // 信任边界：只服务宿主认得的工作目录。解析与错误文案在 trustedRootFor 里，
                     // 预览面板的三条路由与导出路由共用同一份（见 preview-view.js）。
@@ -2276,7 +2612,7 @@ export function registerMemoryView(ctx, { getMemory, getConfig, resolveHostOcrCr
                         sendJson(res, trust.status, { ok: false, error: trust.error, workspaces });
                         return;
                     }
-                    const snapshot = await buildSnapshot({ root: trust.root, memory, query, label: trust.label, origin, kbQuery, kbFolder, kbRecursive, kbOffset, kbLimit, kbSort, kbSortDir, kbDoc, kbChunk, kbRelated, kbSummaries, kbSummariesOffset, kbSummariesLimit });
+                    const snapshot = await buildSnapshot({ root: trust.root, memory, query, label: trust.label, origin, kbQuery, kbFolder, kbRecursive, kbOffset, kbLimit, kbSort, kbSortDir, kbDoc, kbChunk, kbRelated, kbSummaries, kbSummariesOffset, kbSummariesLimit, kbStats });
                     snapshot.workspaces = workspaces;
                     sendJson(res, 200, snapshot);
                 } catch (error) {
@@ -2323,7 +2659,33 @@ export function registerMemoryView(ctx, { getMemory, getConfig, resolveHostOcrCr
             kind: 'exact',
             path: KB_UPLOAD_PATH,
             handler: async (req, res) => {
-                await handleKbUploadRoute(req, res, ctx, () => getMemory() ?? {});
+                await handleKbUploadRoute(
+                    req, res, ctx,
+                    () => getMemory() ?? {},
+                    () => (typeof getConfig === 'function' ? getConfig() : {}) ?? {},
+                    resolveHostOcrCredential,
+                );
+            },
+        }),
+        webServer.register({
+            kind: 'exact',
+            path: KB_STAGE_PATH,
+            handler: async (req, res) => {
+                await handleKbStageRoute(req, res, ctx, () => getMemory() ?? {});
+            },
+        }),
+        webServer.register({
+            kind: 'exact',
+            path: KB_STAGE_PART_PATH,
+            handler: async (req, res) => {
+                await handleKbStagePartRoute(req, res, ctx, () => getMemory() ?? {});
+            },
+        }),
+        webServer.register({
+            kind: 'exact',
+            path: KB_STAGE_DROP_PATH,
+            handler: async (req, res) => {
+                await handleKbStagePartRoute(req, res, ctx, () => getMemory() ?? {});
             },
         }),
         webServer.register({

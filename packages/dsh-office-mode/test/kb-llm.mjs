@@ -8,7 +8,7 @@
  *   - 切片不丢字：块正文 === source.slice(span)，且全部非空白字符恰好被覆盖一次；
  *   - 摘要不替代原文：摘要另存，正文永远是原文切片；
  *   - 长文有界可续：60k 字符分多箱，单次只跑上限箱数，可续跑，超预算明确暂停；
- *   - 千万字量级：预估出上千次调用，默认预算下直接 over-budget（零调用）。
+ *   - 预算：总调用上限已取消（不再按份拒绝）；单轮上限 0 = 一次跑完，>0 可暂停续跑。
  *
  * 跑法：node test/kb-llm.mjs
  */
@@ -34,6 +34,11 @@ import {
     normalizeKbLlmConfig,
     parseJsonLoose,
     planKbBatches,
+    planBoundaryBatches,
+    boundaryChunksOf,
+    buildKbBoundaryPrompt,
+    buildKbBoundarySystemPrompt,
+    kbLlmStrategyOf,
     readKbLlmJob,
     runKbLlmJob,
     writeKbLlmJob,
@@ -370,46 +375,34 @@ await check('长文分批有界：单箱不超过 maxInputChars，可暂停可�
     assertCoverage(source, last.chunks);
 });
 
-await check('超预算：默认预算下 60k 字符直接 over-budget 且零调用', async () => {
+await check('总预算已取消：填了 maxCalls 也不再拒绝，按单次上限暂停（第一百一十七轮）', async () => {
     const source = longDoc(60_000);
-    let called = 0;
-    const result = await runKbLlmJob({
-        text: source,
-        config: { ...BASE_CONFIG, maxInputChars: 4_000, maxCalls: 3 },
-        generate: async () => { called += 1; return { ok: true, text: '{}' }; },
-    });
-    assert.equal(result.status, 'over-budget');
-    assert.equal(result.calls, 0);
-    assert.equal(called, 0);
-    assert.ok(result.reason.includes('超过硬上限'));
+    const config = { ...BASE_CONFIG, maxInputChars: 4_000, maxCalls: 3, maxCallsPerRun: 2 };
+    const estimate = estimateKbLlmJob(source, config);
+    assert.ok(estimate.calls > 3, '夹具要比任何旧预算都大：' + estimate.calls);
+    assert.equal(estimate.overBudget, false, '总预算字段被忽略，不再估出「超预算」');
+    const calls = [];
+    const result = await runKbLlmJob({ text: source, config, generate: makeFakeGenerator(calls) });
+    assert.notEqual(result.status, 'over-budget', '不能再按份拒绝：识别成本已经花掉了');
+    assert.equal(result.status, 'paused', '单轮上限仍会暂停（可续跑），但不再拒绝');
+    assert.equal(calls.length, 2);
 });
 
-await check('跑到一半到顶：budget 暂停（可续），不报成功', async () => {
+await check('跑到一半按单次上限暂停，续跑从断点接着跑到底（第一百一十七轮）', async () => {
     const source = longDoc(60_000);
     const calls = [];
-    const config = { ...BASE_CONFIG, maxInputChars: 4_000, maxCallsPerRun: 3, maxCalls: 100 };
+    const config = { ...BASE_CONFIG, maxInputChars: 4_000, maxCallsPerRun: 3 };
     const estimate = estimateKbLlmJob(source, config);
     const paused = await runKbLlmJob({ text: source, config, generate: makeFakeGenerator(calls) });
     assert.equal(paused.status, 'paused');
     assert.equal(paused.doneBatches, 3);
 
-    // 用户把总上限调低后，续跑会在预算处停住（此时才叫 budget，不是静默成功）。
-    const capped = await runKbLlmJob({
-        text: source,
-        config: { ...config, maxCalls: 5 },
-        generate: makeFakeGenerator(calls),
-        state: paused.state,
-    });
-    assert.equal(capped.status, 'budget');
-    assert.equal(capped.doneBatches, 5);
-    assert.ok(capped.reason.includes('停在 5/'));
-
-    // 再把预算调回来，必须从第 5 批继续，而不是重头再来（单轮仍受 maxCallsPerRun 限制）。
-    let resumed = await runKbLlmJob({ text: source, config, generate: makeFakeGenerator(calls), state: capped.state });
-    assert.equal(resumed.doneBatches, 8, '续跑应从第 5 批继续，再跑本轮上限 3 批');
+    // 续跑必须从第 3 批继续，不是重头再来（每轮仍受 maxCallsPerRun 限制）。
+    let resumed = await runKbLlmJob({ text: source, config, generate: makeFakeGenerator(calls), state: paused.state });
+    assert.equal(resumed.doneBatches, 6, '续跑应从第 3 批继续，再跑本轮上限 3 批');
     assert.equal(resumed.status, 'paused');
     let guard = 0;
-    while (resumed.status === 'paused' && guard < 50) {
+    while (resumed.status === 'paused' && guard < 200) {
         guard += 1;
         resumed = await runKbLlmJob({ text: source, config, generate: makeFakeGenerator(calls), state: resumed.state });
     }
@@ -418,11 +411,12 @@ await check('跑到一半到顶：budget 暂停（可续），不报成功', asy
     assert.equal(calls.length, estimate.batches);
 });
 
-await check('千万字量级：预估上千次调用，默认预算直接 over-budget', async () => {
+await check('千万字量级：默认不设调用上限，旧配置里的 400 也被忽略（第一百一十七轮）', async () => {
     const source = '字'.repeat(10_000_000);
     const estimate = estimateKbLlmJob(source, DEFAULT_KB_LLM);
     assert.ok(estimate.calls > 1_500, '千万字应预估出上千次调用，实际 ' + estimate.calls);
-    assert.equal(estimate.overBudget, true);
+    assert.equal(estimate.overBudget, false, '默认 maxCalls=0 表示不设上限：大书不该在识别完才被拒');
+    assert.equal(DEFAULT_KB_LLM.maxCalls, 0);
     let called = 0;
     const result = await runKbLlmJob({
         text: source,
@@ -431,6 +425,9 @@ await check('千万字量级：预估上千次调用，默认预算直接 over-b
     });
     assert.equal(result.status, 'off', '默认配置仍是 off');
     assert.equal(called, 0);
+    // 旧配置里存着的 400 也一律忽略：这个上限已经不参与判断。
+    assert.equal(estimateKbLlmJob(source, { ...BASE_CONFIG, maxCalls: 400 }).overBudget, false);
+    assert.equal(normalizeKbLlmConfig({ ...BASE_CONFIG, maxCalls: 400 }).maxCalls, 0);
 });
 
 // ── 纯函数零件 ─────────────────────────────────────────────────────────────
@@ -473,7 +470,7 @@ await check('配置归一化：坏值落默认，不抛；回执不带 Key', asy
     assert.notEqual(kbLlmProfile({ ...BASE_CONFIG, model: 'a' }), kbLlmProfile({ ...BASE_CONFIG, model: 'b' }));
     // 第 2 版（第一百零一轮）：块起点带重叠，重叠量也进 profile —— 同内容但重叠不同
     // 必须算成不同档，否则「补上重叠」的升级会被判成内容没变、旧的非重叠块永远留着。
-    assert.ok(kbLlmProfile(BASE_CONFIG).startsWith('llm:3:'));
+    assert.ok(kbLlmProfile(BASE_CONFIG).startsWith('llm:4:'));
     // 重叠量按**归一化后**的 maxChunkChars 派生：BASE_CONFIG 没显式给这一项时，
     // kbLlmProfile 用的是 DEFAULT_KB_LLM 的值，直接读原始对象会断言到错误的档。
     assert.ok(kbLlmProfile(BASE_CONFIG).includes(':' + chunkOverlapFor(normalizeKbLlmConfig(BASE_CONFIG).maxChunkChars)),
@@ -507,9 +504,202 @@ await check('输出预算收紧：默认 1500 token 每箱最多 8 组，提示�
     for (const batch of plan.batches) assert.ok(batch.units.length <= 8, '单箱分组数不得超过输出预算：' + batch.units.length);
     const estimate = estimateKbLlmJob(source, { maxInputChars: 60_000, maxUnitsPerBatch: 60, maxOutputTokens: 1_500 });
     assert.equal(estimate.unitsPerBatch, 8);
-    const system = buildKbLlmSystemPrompt(8);
-    assert.ok(system.includes('最多 8 个分组'), system);
-    assert.ok(system.includes('120 字'), system);
+    // 上限写在用户消息末尾（R6）：系统提示保持逐箱稳定，才能吃到上游前缀缓存。
+    const system = buildKbLlmSystemPrompt({ summary: true });
+    assert.ok(!system.includes('最多 '), '系统提示里不能出现每箱上限：' + system);
+    const prompt = buildKbLlmPrompt({ units: plan.batches[0].units, source, maxGroups: plan.batches[0].units.length });
+    assert.ok(prompt.includes('最多分成 ' + plan.batches[0].units.length + ' 组'), prompt);
+    assert.ok(prompt.includes('120 字'), prompt);
+});
+
+await check('前缀稳定：系统提示不随每箱数字变化，只有用户消息带每箱约束（第一百一十三轮 R6）', async () => {
+    const a = buildKbLlmSystemPrompt({ summary: true });
+    const b = buildKbLlmSystemPrompt({ summary: true });
+    assert.equal(a, b, '同配置两次构造必须逐字节一致');
+    const source = sampleDoc(1, 2);
+    const plan = planKbBatches(source, { maxInputChars: 10_000 });
+    const units = plan.batches[0].units;
+    const one = buildKbLlmPrompt({ units, source, maxGroups: 8 });
+    const two = buildKbLlmPrompt({ units, source, maxGroups: 2 });
+    assert.ok(one.includes('最多分成 ' + Math.min(8, units.length) + ' 组'), one);
+    assert.ok(two.includes('最多分成 ' + Math.min(2, units.length) + ' 组'), two);
+    assert.notEqual(one, two, '上限变了用户消息必须变（系统提示不变）');
+    assert.ok(a.length > 100 && a.includes('只输出 JSON'));
+});
+
+await check('只开切片时不请求摘要：分组协议的系统提示与回复形状都不带 summary（第一百一十三轮 R1）', async () => {
+    const system = buildKbLlmSystemPrompt({ summary: false });
+    assert.ok(system.includes('不需要摘要'), system);
+    assert.ok(!system.includes('1~3 句摘要'), '切片档不能再要求摘要');
+    assert.ok(!system.includes('"summary"'), '切片档的回复形状里不该有 summary 字段');
+    const source = sampleDoc(1, 2);
+    const plan = planKbBatches(source, { maxInputChars: 10_000 });
+    const prompt = buildKbLlmPrompt({ units: plan.batches[0].units, source, summary: false });
+    assert.ok(prompt.includes('不需要写摘要'), prompt);
+    assert.ok(!prompt.includes('120 字'), '不写摘要就不该再限摘要字数');
+});
+
+/** 无标题的正文：段落按 maxChunkChars 累积，块间边界都是「硬切」，正好需要模型看窗口。 */
+function plainDoc(targetChars = 20_000) {
+    const parts = [];
+    let size = 0;
+    let index = 0;
+    while (size < targetChars) {
+        index += 1;
+        const line = '第' + index + '段：结构切块把段落当作原子单位，硬的边界只出现在超长段落里。'
+            + '这一句用来把段落撑长，便于观察边界落在句末还是段中。'.repeat(2);
+        parts.push(line);
+        parts.push('');
+        size += line.length + 1;
+    }
+    return parts.join('\n');
+}
+
+/** 假模型：每个边界都选 B（保持原边界）。 */
+function makeBoundaryGenerator(calls = []) {
+    return async ({ system, prompt, maxTokens }) => {
+        calls.push({ system, prompt, maxTokens });
+        const count = [...prompt.matchAll(/^\[(\d+)\]/gm)].length;
+        return { ok: true, text: JSON.stringify({ choices: 'B'.repeat(count) }), finish: 'stop', error: '' };
+    };
+}
+
+await check('只切片走边界窗口：只发窗口不发整篇、不写摘要、块正文仍是原文切片（第一百一十四轮 R2）', async () => {
+    const source = plainDoc(20_000);
+    const config = { ...BASE_CONFIG, chunking: true, summary: false, maxInputChars: 6_000 };
+    assert.equal(kbLlmStrategyOf(config), 'boundary');
+    assert.equal(kbLlmStrategyOf({ ...config, summary: true }), 'groups');
+    const plan = planBoundaryBatches(source, config);
+    assert.ok(plan.windows.length >= 3, '2 万字在 3000 字块下应有多个边界，实际 ' + plan.windows.length);
+    assert.equal(plan.windows.length, plan.base.length - 1, '没有标题时每个块间边界都该问');
+    assert.equal(plan.skipped, 0, '没有标题行就不该跳过任何边界');
+    for (const batch of plan.batches) {
+        assert.ok(batch.chars <= config.maxInputChars, '单箱窗口字符不得超上限：' + batch.chars);
+        const prompt = buildKbBoundaryPrompt({ windows: batch.windows, total: plan.windows.length });
+        assert.ok(prompt.length <= config.maxInputChars + 200, '单箱 prompt 不得超上限太多：' + prompt.length);
+    }
+    const calls = [];
+    const result = await runKbLlmJob({ text: source, config, generate: makeBoundaryGenerator(calls) });
+    assert.equal(result.status, 'done');
+    assert.equal(result.strategy, 'boundary');
+    assert.equal(result.calls, plan.batches.length);
+    assert.equal(calls.length, plan.batches.length);
+    assert.equal(result.summaries.length, 0, '边界协议不写摘要');
+    assert.equal(result.degraded, 0);
+    assertCoverage(source, result.chunks);
+    // 只发窗口：提示词合计必须远小于正文（旧分组协议是整篇都发）。
+    const promptChars = calls.reduce((sum, call) => sum + call.prompt.length, 0);
+    assert.ok(promptChars < source.length * 0.6, '窗口提示合计应远小于正文，实际 ' + promptChars + '/' + source.length);
+    assert.ok(calls.every((call) => call.system === buildKbBoundarySystemPrompt()), '系统提示必须逐字节不变（前缀缓存）');
+    assert.ok(calls[0].prompt.includes('⟦边界⟧'), '窗口里要标出边界位置');
+    assert.ok(!calls[0].system.includes('summary'), '边界协议的系统提示里不该出现 summary');
+});
+
+await check('边界窗口跟着块大小缩放：小块不再发比块还大的窗口（第一百一十五轮）', async () => {
+    const source = plainDoc(20_000);
+    const config = { ...BASE_CONFIG, chunking: true, summary: false, maxChunkChars: 600, minChunkChars: 150 };
+    const plan = planBoundaryBatches(source, config);
+    assert.equal(plan.windowChars, 90, '600 字块 → 90 字窗口（0.15 倍，夹在 48~150 之间）');
+    assert.ok(plan.windows.length > 0, '这份正文应有边界可问');
+    for (const win of plan.windows) {
+        assert.ok(win.tail.length <= plan.windowChars, '左侧窗口不超过 windowChars');
+        assert.ok(win.head.length <= plan.windowChars, '右侧窗口不超过 windowChars');
+    }
+    const big = planBoundaryBatches(source, { ...config, maxChunkChars: 4_000 });
+    assert.equal(big.windowChars, 150, '大块仍用 150 字上限');
+});
+
+await check('边界动作落地：全 B 等于确定性切块，A/C 挪到句末（R2）', async () => {
+    const source = plainDoc(20_000);
+    const config = { ...BASE_CONFIG, chunking: true, summary: false };
+    const plan = planBoundaryBatches(source, config);
+    assert.ok(plan.windows.length >= 3, '无标题文档应切出多个边界，实际 ' + plan.windows.length);
+    const baseStarts = plan.base.map((chunk) => chunk.span.start);
+    const baseEnds = plan.base.map((chunk) => chunk.span.end);
+    const allB = boundaryChunksOf(source, plan, plan.windows.map(() => 'B'), config);
+    assert.deepEqual(allB.map((chunk) => chunk.span.start), baseStarts, '全 B 时必须与确定性切块逐块一致');
+    assert.deepEqual(allB.map((chunk) => chunk.span.end), baseEnds, '全 B 时块尾也必须一致');
+    assertCoverage(source, allB);
+
+    const mixed = boundaryChunksOf(source, plan, plan.windows.map((_, index) => ['A', 'B', 'C'][index % 3]), config);
+    assertCoverage(source, mixed);
+    assert.equal(mixed.length, allB.length, 'A/C 只挪边界，不增删块');
+    // splitDocument 按整段收口，块本身可能比上限多几十字；这里只禁止「被动作撑到明显超限」。
+    const maxChars = Number(config.maxChunkChars) || 3000;
+    assert.ok(mixed.every((chunk) => chunk.span.end - chunk.span.start <= maxChars + 400), '任何动作都不能把块撑破上限');
+
+    const window = plan.windows[0];
+    assert.ok(Number.isFinite(window.altPrev) && window.altPrev > 0, '边界左边应能找到句末');
+    assert.ok(Number.isFinite(window.altNext), '边界右边应能找到句末');
+    const movedLeft = boundaryChunksOf(source, plan, ['A', ...plan.windows.slice(1).map(() => 'B')], config);
+    assert.equal(movedLeft[0].span.end, window.altPrev, 'A 必须落在左边最近的句末');
+    const movedRight = boundaryChunksOf(source, plan, ['C', ...plan.windows.slice(1).map(() => 'B')], config);
+    assert.equal(movedRight[0].span.end, window.altNext, 'C 必须落在右边最近的句末');
+    assert.equal(movedRight[0].text, source.slice(0, window.altNext), '挪完正文仍是原文切片');
+});
+
+await check('标题边界不问模型：按章切碎的文档 0 次调用，块就是确定性切块（R2 成本闸）', async () => {
+    const source = longDoc(20_000);
+    const config = { ...BASE_CONFIG, chunking: true, summary: false };
+    const plan = planBoundaryBatches(source, config);
+    assert.ok(plan.skipped >= 5, '每章开头都是结构边界，实际跳过 ' + plan.skipped);
+    assert.equal(plan.windows.length + plan.skipped, plan.base.length - 1, '边界要么问、要么被跳过');
+    let called = 0;
+    const result = await runKbLlmJob({ text: source, config, generate: async () => { called += 1; return { ok: true, text: '{}' }; } });
+    assert.equal(called, 0, '全是标题边界时不该调用模型');
+    assert.equal(result.status, 'done');
+    assert.equal(result.chunks.length, plan.base.length);
+    assertCoverage(source, result.chunks);
+});
+
+await check('坏 choices 只降级这一箱：长度不符 / 非法字母都保持原边界（R2）', async () => {
+    const source = plainDoc(12_000);
+    const config = { ...BASE_CONFIG, chunking: true, summary: false };
+    const plan = planBoundaryBatches(source, config);
+    const bad = async () => ({ ok: true, text: JSON.stringify({ choices: 'XYZ' }), finish: 'stop', error: '' });
+    const result = await runKbLlmJob({ text: source, config, generate: bad });
+    assert.equal(result.status, 'done');
+    assert.ok(result.degraded >= 1, '解析失败必须记降级');
+    assert.ok(result.errors.some((line) => line.includes('choices')), result.errors.join(' | '));
+    assertCoverage(source, result.chunks);
+    assert.deepEqual(result.chunks.map((chunk) => chunk.span.start), plan.base.map((chunk) => chunk.span.start), '坏输出保持原边界');
+});
+
+await check('短文档没有块间边界：0 次模型调用，仍按确定性切块落库（R2）', async () => {
+    const source = '一段很短的材料。'.repeat(20);
+    const config = { ...BASE_CONFIG, chunking: true, summary: false };
+    let called = 0;
+    const result = await runKbLlmJob({ text: source, config, generate: async () => { called += 1; return { ok: true, text: '{}' }; } });
+    assert.equal(called, 0, '没有边界就不该调用模型');
+    assert.equal(result.status, 'done');
+    assert.equal(result.calls, 0);
+    assert.equal(result.chunks.length, 1);
+    assertCoverage(source, result.chunks);
+});
+
+await check('预估：只切片的输入只算窗口（远小于整篇），输出是字母量级，并给出金额（R2/R8/R10）', async () => {
+    const source = plainDoc(100_000);
+    const config = { ...BASE_CONFIG, chunking: true, summary: false };
+    const estimate = estimateKbLlmJob(source, config);
+    assert.equal(estimate.strategy, 'boundary');
+    assert.equal(estimate.windows, estimate.units - 1);
+    assert.ok(estimate.estimatedInputTokens > 0);
+    assert.ok(estimate.estimatedInputTokens < estimate.chars * 0.6 * 0.2, '窗口输入应远小于整篇：' + estimate.estimatedInputTokens);
+    assert.ok(estimate.estimatedOutputTokens < 1_000, '边界输出是字母量级：' + estimate.estimatedOutputTokens);
+    const whole = estimateKbLlmJob(source, { ...config, summary: true });
+    assert.equal(whole.strategy, 'groups');
+    assert.ok(whole.estimatedInputTokens > estimate.estimatedInputTokens * 4, '整篇分组输入应显著高于边界窗口');
+    assert.ok(whole.estimatedOutputTokens > estimate.estimatedOutputTokens * 4, '摘要输出应显著高于边界字母');
+    assert.ok(estimate.estimatedOutputTokensUpper >= estimate.estimatedOutputTokens);
+    // 价格：deepseek-flash 是一手条目；未知模型必须如实说未知。
+    const priced = estimateKbLlmJob(source, { ...config, model: 'deepseek-flash', provider: 'deepseek' });
+    assert.equal(priced.price.known, true, 'deepseek 的预估价必须能算出来：' + JSON.stringify(priced.price));
+    assert.equal(priced.price.estimated, false);
+    assert.ok(priced.price.totalUSD > 0 && priced.price.totalUSD < 1, '10 万字的预估价应是分级美分：' + priced.price.totalUSD);
+    assert.ok(priced.price.upperUSD >= priced.price.totalUSD);
+    const unknown = estimateKbLlmJob(source, { ...config, model: 'no-such-model-xyz', provider: '' });
+    assert.equal(unknown.price.known, false);
+    assert.ok(unknown.price.reason.includes('models.dev'), unknown.price.reason);
 });
 
 await check('截断重试：finish=length 且分组不完整，翻倍输出上限重试一次', async () => {
@@ -555,14 +745,14 @@ await check('截断两次：明确降级并写明截断，不静默拼接半份 
     assertCoverage(source, result.chunks);
 });
 
-await check('预算不够时不重试：只降级，不越总调用上限', async () => {
+await check('本轮调用名额用完不重试：只降级，不越单轮上限', async () => {
     const source = sampleDoc(1, 2);
     let called = 0;
     const generate = async () => {
         called += 1;
         return { ok: true, text: JSON.stringify({ groups: [] }), finish: 'length', truncated: true };
     };
-    const result = await runKbLlmJob({ text: source, config: { ...BASE_CONFIG, maxCalls: 1 }, generate });
+    const result = await runKbLlmJob({ text: source, config: { ...BASE_CONFIG, maxCallsPerRun: 1 }, generate });
     assert.equal(called, 1);
     assert.equal(result.retried, 0);
     assert.equal(result.truncated, 1);

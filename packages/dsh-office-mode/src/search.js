@@ -4,7 +4,7 @@
  * 为什么解析要交给子代理：一次检索会带回几十条结果与整页正文，如果这些
  * 原文直接回流主会话，主上下文会被检索结果灌满，之后真正要做的排版与
  * 措辞反而没有余地。所以约定是——子代理只带回「我写到了哪个文件」，
- * 主会话再用 office_parse_findings 把文件读成几十行摘要。
+ * 主会话再用 office_search_dispatch 把文件读成几十行摘要。
  *
  * 落盘而不是回传还有第二个好处：结果文件留在工作目录里，可以复核、可以
  * 追查出处，也能被后续的若干次调用反复引用，而不是一次性烧掉。
@@ -39,8 +39,8 @@ import {
  * web_fetch（办公 preset 已不声明 tool-web），检索与取正文走插件自己的抓取工具：
  *
  * 分组与理由：
- *   检索   office_web_search —— 插件的免 Key 抓取搜索（抓 DuckDuckGo HTML 解析）
- *   取正文 office_web_fetch —— 打开具体页面拿原文（PDF 由 office.pdf 抽文本）
+ *   检索   web_search —— 插件的免 Key 抓取搜索（抓 DuckDuckGo HTML 解析）
+ *   取正文 web_fetch —— 打开具体页面拿原文（PDF 由 office.pdf 抽文本）
  *   读     read / read_image —— 读文件；图片要能看（图表、截图、扫描件）
  *   写     write —— 结果写盘，唯一的交付方式
  *
@@ -54,9 +54,9 @@ import {
  */
 export const CHANNEL_TOOLS = [
     // 检索（插件的网页抓取通道，免 Key）
-    'office_web_search',
+    'web_search',
     // 取正文
-    'office_web_fetch',
+    'web_fetch',
     // 读（含图片：图表 / 截图 / 扫描件）
     'read',
     'read_image',
@@ -73,7 +73,7 @@ export const DEFAULT_MAX_PARALLEL = 4;
  *
  * 名字刻意叫 asText 而不是 text：本模块有太多形参本身就叫 `text`（提纲正文、
  * 文件内容），叫 `text` 会与之同名遮蔽——writeBrief 曾因此把参数当函数调，
- * 报「text is not a function」，检索三步走从第一步就整条失效。
+ * 报「text is not a function」，渠道覆盖检索从出提纲那一步就整条失效。
  */
 function asText(value) {
     return typeof value === 'string' ? value.trim() : '';
@@ -119,7 +119,7 @@ export async function writeBrief(root, topic, typeId, audience, briefText, outpu
  * 生成一个渠道子代理的初始任务。
  *
  * 提示词只做三件事：告诉它负责哪个渠道、怎么调检索工具、把结果写成什么
- * 格式。格式要求是硬约束——office_parse_findings 按它能解析的形状来读，
+ * 格式。格式要求是硬约束——office_search_dispatch 按它能解析的形状来读，
  * 写歪了就解析不出结论。
  */
 export function buildChannelPrompt(channel, topic, outputPath, typeName, siteEntries = []) {
@@ -133,21 +133,21 @@ export function buildChannelPrompt(channel, topic, outputPath, typeName, siteEnt
     lines.push('');
     lines.push('怎么做');
     if (channel.engine === 'fetch') {
-        lines.push('- 先用 office_web_search 找到该主题的权威页面 URL，再用 office_web_fetch 取回正文。');
+        lines.push('- 先用 web_search 找到该主题的权威页面 URL，再用 web_fetch 取回正文。');
     } else if (channel.engine === 'platform') {
         const site = PLATFORM_SITE_HINTS[channel.platform] ?? channel.platform;
-        lines.push('- 用 office_web_search 加 site: 限定搜这个平台：office_web_search({ queries: ["site:' + site + ' <查询>"] })。');
+        lines.push('- 用 web_search 加 site: 限定搜这个平台：web_search({ queries: ["site:' + site + ' <查询>"] })。');
         lines.push('- site: 结果太少或不准时，改用下面这几条不限定域名的查询兜底，');
         lines.push('  并在结果文件里注明「经搜索引擎间接取得」——间接结果少了平台侧的排序与完整性，不能当直连结果用。');
         for (const query of materializeQueries(channel.fallbackQueries ?? [], topic)) {
             lines.push('    · ' + query);
         }
     } else if (channel.engine === 'timed') {
-        lines.push('- 用 office_web_search 检索，把时间窗写进查询词（如「<查询> 最新」「<查询> 本月」）来锁定近期事实。');
+        lines.push('- 用 web_search 检索，把时间窗写进查询词（如「<查询> 最新」「<查询> 本月」）来锁定近期事实。');
         lines.push('- 抓取通道没有独立的时间窗参数：抓回来的旧文要看页面日期，过期的自己丢掉。');
-        lines.push('- 再回看更早的报道补背景时，仍用 office_web_search，在查询里换成「始末」「背景」这类词。');
+        lines.push('- 再回看更早的报道补背景时，仍用 web_search，在查询里换成「始末」「背景」这类词。');
     } else {
-        lines.push('- 用 office_web_search({ queries: [...] }) 一次传多条查询，并发执行。');
+        lines.push('- 用 web_search({ queries: [...] }) 一次传多条查询，并发执行。');
     }
     const queries = materializeQueries(channel.queries, topic);
     if (queries.length > 0) {
@@ -155,12 +155,12 @@ export function buildChannelPrompt(channel, topic, outputPath, typeName, siteEnt
         for (const query of queries) lines.push('    · ' + query);
     }
     lines.push('- 至少换 2 组不同角度的查询，不要搜一次就收工。');
-    lines.push('- 查到的关键页面要 office_web_fetch 看原文，不要只依赖搜索摘要。');
+    lines.push('- 查到的关键页面要 web_fetch 看原文，不要只依赖搜索摘要。');
     // 站点优先（第三十四轮）：任务书里给出这个渠道对应的优先站点与退路 ——
     // 子代理是独立上下文，不写清它不知道清单存在，也不知道查不到时该怎么交代。
     if (Array.isArray(siteEntries) && siteEntries.length > 0) {
         lines.push('- 优先从这些站点找：' + siteEntries.map((item) => item.label + '（' + item.domain + '）').join('、') + '。');
-        lines.push('  更省事的做法是直接让工具限定：office_web_search({ queries: [...], sites: \'' + channel.siteType + '\' })'
+        lines.push('  更省事的做法是直接让工具限定：web_search({ queries: [...], sites: \'' + channel.siteType + '\' })'
             + ' —— 它会把查询限定到清单里的这几条，命中的来源排前面并按类型汇总。');
         lines.push('  这些站点被墙或没收录时不要死磕：换回不限定来源的查询，并在文件里写一行「优先站点没查到」。');
     }
@@ -178,8 +178,8 @@ export function buildChannelPrompt(channel, topic, outputPath, typeName, siteEnt
 
     lines.push('');
     lines.push('你手上的工具（只有这些，够用就够用）');
-    lines.push('- office_web_search：检索（插件的网页抓取通道，免 Key，抓 DuckDuckGo HTML 解析）');
-    lines.push('- office_web_fetch：打开具体页面拿原文');
+    lines.push('- web_search：检索（插件的网页抓取通道，免 Key，抓 DuckDuckGo HTML 解析）');
+    lines.push('- web_fetch：打开具体页面拿原文');
     lines.push('- read / read_image：读文件；图片用 read_image 看');
     lines.push('- write：把结果写下去，这是你唯一的交付方式');
     lines.push('- 没有命令执行、没有子代理、没有文档生成工具，也不需要。');
@@ -204,7 +204,7 @@ export function buildChannelPrompt(channel, topic, outputPath, typeName, siteEnt
  * **不能写 `ctx.subagents`**：cordis 的 ctx 是个代理，读一个没写进 inject 的服务
  * 属性会**当场抛错**——`cannot get property "subagents" without inject`——
  * 而不是返回 undefined。2026-09-25 那一轮的真实会话里，`office_search_dispatch`
- * 两次都死在这一行上（检索三步走的第二步因此从上线起就没跑通过）。
+ * 两次都死在这一行上（渠道覆盖检索的派工因此从上线起就没跑通过）。
  *
  * `ctx.get(name)` 的契约恰恰相反：按 cordis 文档它是「Read a service from the
  * store without the inject requirement」，服务没挂载时返回 undefined。同一个
@@ -250,7 +250,7 @@ export function subagentsOf(ctx) {
  * 修好之后那条记忆就是错的。
  *
  * 这条探针现在是**运行时**判断（问 ctx.tools.schemas），所以工具面换成插件自己的
- * 抓取工具（office_web_search / office_web_fetch）之后它同样自动认出「齐备」——
+ * 抓取工具（web_search / web_fetch）之后它同样自动认出「齐备」——
  * 不需要改这里。
  *
  * 宿主 dsh-tools 给了正路：`ctx.tools.schemas(scope)` 返回该作用域**可见**的 schema，
@@ -340,7 +340,7 @@ export function resetToolGapMemo() {
  * 派工拿不到 subagents 服务时的失败说明。
  *
  * 这段话是给**模型**看的，所以必须可执行：办公模式里 Agent Teams 是默认开启的
- * （spawn_teammate / send_message / team_task_*），检索三步走的第二步可以整条
+ * （spawn_teammate / send_message / team_task_*），渠道覆盖检索的派工可以整条
  * 降级到它——手写派工一样能拿到材料，只是不再有插件定死的分流表与任务书格式。
  * 2026-09-23 那一轮模型自己就是这么救回来的（开发期的专题笔记里有复现记录）。
  */
@@ -348,7 +348,7 @@ export const NO_SUBAGENTS_HINT = '当前组合里没有 subagents 服务，检�
     + '落盘的提纲（brief.md）仍然能用，两条替代路径：'
     + '① 降级到 Agent Teams：按提纲里的渠道逐个 spawn_teammate（一个渠道一个成员），'
     + '任务书写清「负责哪个渠道、材料写进哪个结果文件、每条结论必须带来源 URL」，'
-    + '成员写完再用 office_parse_findings 读回摘要；'
+    + '成员写完再用 office_search_dispatch 读回摘要；'
     + '② 或者把提纲当人工检索清单直接用。';
 
 /**
@@ -421,7 +421,7 @@ export function channelQueries(channel, topic) {
  * 这是「没有子代理、或派工跑不起来时，检索仍然要能用」这条需求的落地：查询由插件
  * 自己发（引擎是宿主的 web 服务或自带的 HTTP 检索），材料仍然落在提纲指定的
  * 结果文件里、仍然是 `- 标题：摘录 (URL)` 的形状，所以第三步
- * office_parse_findings 一行都不用改。
+ * office_search_dispatch 一行都不用改。
  *
  * 与子代理的差别照实写在文件里：内置通道不会自己换角度追查，也不会判断
  * 「这条说法该不该信」，它只负责把来源与摘录搬回来。
@@ -982,13 +982,13 @@ export function renderDispatch(value) {
         lines.push('⚠️ ' + total + ' 个渠道一条来源都没拿到 —— 这**不是**「这个题目没有资料」，'
             + '更像是检索通道整条没通（出口被拦 / 通道没配）。别把「未找到」当成结论。');
         if (hintOnce(value.sessionId, 'search-no-sources')) {
-            lines.push('  先确认哪条通道是活的：office_search_run({ queries: [...] }) 直查一轮（它按设置页的通道顺序走，'
+            lines.push('  先确认哪条通道是活的：office_search_dispatch({ queries: [...] }) 直查一轮（它按设置页的通道顺序走，'
                 + '包含宿主 web 服务），或到设置页「办公模式 → 检索编排 → 出口代理」填代理'
                 + '（形如 http://127.0.0.1:7897），然后重新派工。');
         }
     }
     lines.push('');
-    lines.push('接着用 office_parse_findings({ paths: [...] }) 读这些文件，再写文档。');
+    lines.push('接着用 office_search_dispatch({ paths: [...] }) 读这些文件，再写文档。');
     // 「不要把结果原文搬进对话」这类长句只在一个会话里第一次出现时说：
     // 同一轮里派工会被反复调，每次复制一遍就是每次都多付一次前缀的钱。
     // 判据在 renderDispatch 里读（调用方不必记得传），拿不到会话身份时按
@@ -1012,10 +1012,10 @@ export async function parseResultFiles(rawArgs, exec, resultLimit) {
     const inputs = Array.isArray(args.paths) ? args.paths.filter((p) => String(p ?? '').trim() !== '') : [];
     if (inputs.length === 0) {
         throw new Error(stepError({
-            step: 'office_parse_findings 收参数',
+            step: 'office_search_dispatch 收参数',
             what: 'paths 不能为空：它是第 2 段（派工）写下的结果文件路径',
             next: '先 office_search_dispatch 跑一轮，把它反馈里每条 job 的 path 原样传过来',
-            shape: 'office_parse_findings({ paths: [".office/search/<主题>/01-channel.md", "…"] })',
+            shape: 'office_search_dispatch({ paths: [".office/search/<主题>/01-channel.md", "…"] })',
         }));
     }
 
@@ -1032,10 +1032,10 @@ export async function parseResultFiles(rawArgs, exec, resultLimit) {
     }
     if (read.length === 0) {
         throw new Error(stepError({
-            step: 'office_parse_findings 读结果文件',
+            step: 'office_search_dispatch 读结果文件',
             what: '这些文件都读不到：' + missing.join('；') + '。确认子代理已经把结果写下来',
             next: '路径写错就照 office_search_dispatch 反馈里每条 job 的 path 重传；文件确实是空的就补一轮检索',
-            shape: 'office_parse_findings({ paths: ["<派工反馈里那条 path>"] })',
+            shape: 'office_search_dispatch({ paths: ["<派工反馈里那条 path>"] })',
         }));
     }
 
@@ -1067,7 +1067,7 @@ export async function parseResultFiles(rawArgs, exec, resultLimit) {
         combined.emptyChannels = emptyChannels;
         if (combined.findings.length === 0) {
             combined.notes.unshift(emptyChannels.length + ' 个渠道只写了「未找到」或没有任何条目：' + emptyChannels.join('、')
-                + ' —— 这不等于「没有资料」，先确认检索通道是通的（office_search_run 直查一轮再派工）。');
+                + ' —— 这不等于「没有资料」，先确认检索通道是通的（office_search_dispatch 直查一轮再派工）。');
         }
     }
     for (const finding of combined.findings) {
@@ -1084,19 +1084,19 @@ export async function parseResultFiles(rawArgs, exec, resultLimit) {
     // 或给了一个收敛为空的串，都要当场拒绝 —— 静默当「没给」会让调用方以为审过了。
     if (args.draft !== undefined && args.draft !== null && typeof args.draft !== 'string') {
         throw new Error(stepError({
-            step: 'office_parse_findings 收参数',
+            step: 'office_search_dispatch 收参数',
             what: `draft 需要一个字符串（产物正文的路径），收到的是 ${Array.isArray(args.draft) ? 'array' : typeof args.draft}`,
             next: '把它写成相对工作目录的路径，或直接省略这个参数（省略 = 不做引用审计）',
-            shape: 'office_parse_findings({ paths: [...], draft: "docs/正文.md" })',
+            shape: 'office_search_dispatch({ paths: [...], draft: "docs/正文.md" })',
         }));
     }
     const draft = typeof args.draft === 'string' ? args.draft.trim() : '';
     if (typeof args.draft === 'string' && draft === '') {
         throw new Error(stepError({
-            step: 'office_parse_findings 收参数',
+            step: 'office_search_dispatch 收参数',
             what: 'draft 给了却是空的（收敛之后没有字符）—— 空路径没法当正文读',
             next: '要么写清产物正文的路径，要么把这个参数整个去掉（去掉 = 不做引用审计）',
-            shape: 'office_parse_findings({ paths: [...], draft: "docs/正文.md" })',
+            shape: 'office_search_dispatch({ paths: [...], draft: "docs/正文.md" })',
         }));
     }
     let text = renderFindings(combined);
@@ -1106,12 +1106,12 @@ export async function parseResultFiles(rawArgs, exec, resultLimit) {
         const shown = displayPath(root, absolute);
         if (/\.(?:docx|xlsx|pptx|doc|xls|ppt|pdf|odt|ods|odp)$/i.test(shown)) {
             throw new Error(stepError({
-                step: 'office_parse_findings 读 draft',
+                step: 'office_search_dispatch 读 draft',
                 what: `draft 收到的是 Office / PDF / ODF 文件（${shown}）—— 本插件的 read() 只给结构与统计，读不到这些容器里的正文`,
                 next: '三条路任选：① 把写文档用的那份 Markdown / 文本源传进来（office.files.write 落盘的那一份）；'
                     + '② office.convert.file({ path, to:"md" }) 先把它转成 Markdown 再传（docx / odt 走 pandoc）；'
                     + '③ PDF 先 office.pdf.text({ path, out }) 抽成文本再传',
-                shape: 'office_parse_findings({ paths: [...], draft: "docs/正文.md" })',
+                shape: 'office_search_dispatch({ paths: [...], draft: "docs/正文.md" })',
             }));
         }
         let draftText;
@@ -1119,20 +1119,20 @@ export async function parseResultFiles(rawArgs, exec, resultLimit) {
             draftText = await readFile(absolute, 'utf8');
         } catch (error) {
             throw new Error(stepError({
-                step: 'office_parse_findings 读 draft',
+                step: 'office_search_dispatch 读 draft',
                 what: `产物正文读不到（${shown}）：${String((error && error.message) || error)}`,
                 next: '先确认文件真的落盘了，再把它相对工作目录的路径传过来',
-                shape: 'office_parse_findings({ paths: [...], draft: "docs/正文.md" })',
+                shape: 'office_search_dispatch({ paths: [...], draft: "docs/正文.md" })',
             }));
         }
         // 编码哨兵：扩展名是文本、内容却不是 UTF-8（GBK 稿子、或被改名成 .txt 的二进制）
         // 读进来是一片乱码 —— 那时判不出事实句，审计会报成「通过」，比报错更糟。
         if (draftText.includes('\u0000')) {
             throw new Error(stepError({
-                step: 'office_parse_findings 读 draft',
+                step: 'office_search_dispatch 读 draft',
                 what: `产物正文不是 UTF-8 文本（${shown} 里读到了空字节，多半是二进制文件改了扩展名）`,
                 next: '把 Markdown / 纯文本那一份传进来；二进制或 Office 文档先按上一条的三个办法转成文本',
-                shape: 'office_parse_findings({ paths: [...], draft: "docs/正文.md" })',
+                shape: 'office_search_dispatch({ paths: [...], draft: "docs/正文.md" })',
             }));
         }
         // 对账用的地址集合 = **材料里出现过的全部地址**：既包括解析出来的结论行

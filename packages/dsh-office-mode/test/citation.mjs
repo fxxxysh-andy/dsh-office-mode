@@ -10,7 +10,7 @@
  *      地址对不对得上本次材料）；
  *   3. 第三项**照实标 null**，且回执里写明「不许拿上面两项冒充」—— 这一条是这条
  *      欠账拖到第五十七轮的原因，也是它最容易在下一轮被悄悄改回去的地方；
- *   4. 落盘断言真的**断言**：`office_parse_findings({ draft })` 在没过时 `ok:false`，
+ *   4. 落盘断言真的**断言**：`office_search_dispatch({ paths, draft })` 在没过时 `ok:false`，
  *      并逐句点名要改哪几句、哪条地址。
  *
  * 跑法：node test/citation.mjs
@@ -237,7 +237,7 @@ await check('空判不当通过：没有事实句或没有地址时，verdict �
     return '空与全散文两种形状都照实说';
 });
 
-// ── 3. 落盘断言：office_parse_findings 的 draft 通道 ─────────────────────────
+// ── 3. 落盘断言：office_search_dispatch({ paths, draft }) 的 draft 通道 ───────
 
 /** 一份材料文件：一条结论挂一个地址（对账用的地址集合就来自这里）。 */
 function writeMaterial(name, url) {
@@ -248,7 +248,7 @@ function writeMaterial(name, url) {
 
 /** 走一次真的工具面（与模型调用同一条路）。 */
 async function parseViaTool(args) {
-    const tool = buildTools(resolveConfig({})).find((item) => item.name === 'office_parse_findings');
+    const tool = buildTools(resolveConfig({})).find((item) => item.name === 'office_search_dispatch');
     return tool.execute(args, exec);
 }
 

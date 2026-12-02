@@ -1,6 +1,6 @@
 {
   "name": "dsh-office-mode",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "办公模式：极简工具面 + 批量执行 + 零依赖 Word/Excel/PPT 引擎。Office mode for DeepSeek Harness.",
   "type": "module",
   "main": "src/index.js",

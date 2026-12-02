@@ -399,7 +399,7 @@ office.python 只能画数据图；照片 / 素材要么用户自己放进工作
 - office.image.info(path)
     → { ok:true, path, bytes, mime, ext, width, height, aspectRatio, sha256,
         insertableInWord, insertableInPpt }；读不到 / 不是位图时回 { ok:false, path, reason }
-    - 不联网、不落盘。只按魔数认 PNG / JPEG / GIF / WebP（WebP 三种块头都读宽高）；
+    - 不联网、不落盘。只按魔数认 PNG / JPEG / GIF / WebP / AVIF（WebP 三种块头、AVIF 的 ispe 都读宽高）；
       SVG / TIFF / BMP 这些不做元信息。嵌之前先看这一条：Word 只吃 PNG / JPEG。
 - await office.image.fromPage(url, { limit?, minWidth? })
     → { ok, url, finalUrl, title, count, results:[候选], skipped:[{url?, reason}], hint }
@@ -534,8 +534,9 @@ WRITING_EVAL_API_KEY / DEEPSEEK_API_KEY 时打印 SKIP，不伪造结果。--moc
 
 「办公模式」页
 工具开关 —— 关掉的工具不出现在模型面前，也不占每次请求的 schema 开销。
-- office_help / office_run / office_memory
-- office_search_run / office_search_dispatch / office_parse_findings
+- office_help / office_run / office_memory / office_search_dispatch
+宿主的 web_search / web_fetch、computer-use 等不在这张表里：它们属于别的插件，
+开关在那一行；本插件不再自带抓取工具，也不掩掉宿主工具。
 开关即时生效：改完立刻重建工具面，不用重启。
 
 工具面守卫（第五十四轮 新-15①）
@@ -544,7 +545,7 @@ WRITING_EVAL_API_KEY / DEEPSEEK_API_KEY 时打印 SKIP，不伪造结果。--moc
   它自己那一层），这一项打开后由插件在**办公会话**里真正掩掉它们：命令行（bash /
   pwsh）、后台任务（job_*）、workflow / ralph、子代理及其控制面、待办、技能、
   目标、插件管理、任务看板。代价写清：模型**自己**起子代理、命令行、后台任务、
-  待办与技能入口都没了；检索三步走的派工**不受影响**（它用的是宿主 subagents 服务，
+  待办与技能入口都没了；渠道覆盖检索的派工**不受影响**（它用的是宿主 subagents 服务，
   不是被掩掉的那个工具）。**即时生效**：已经在跑的办公会话也会立刻重算掩码
   （那些入口当场消失，不必重开）。
 
@@ -592,7 +593,9 @@ WRITING_EVAL_API_KEY / DEEPSEEK_API_KEY 时打印 SKIP，不伪造结果。--moc
      它的**投影**，由插件生成。改记忆只能走 office_memory，直接编辑 Markdown
      会在下次写入时被覆盖。
    - 容量：用户偏好默认 4096 字节、项目与环境默认 10240 字节。装不下时按
-     「重要度低、更旧」的顺序把条目下沉到归档，并在 MEMORY.md 里留一条指路
+     「重要度低、更旧」的顺序把条目下沉到归档（**读取次序的逆序**：同重要度内读的时候
+     新的在前，忘的时候就从最旧的开始忘；改过的条目 updatedAt 刷新，不会被当成旧的先
+     忘掉），并在 MEMORY.md 里留一条指路
      条目；不会静默丢掉内容。**单条也有上限**（默认 2800 字节，设置页可调，
      0 = 不限）：超过会被拒绝，要求压成一两句、细节放进 source 指的输入文件或
      先 kb-ingest 入库；另有一条建议线（默认 1200 字节），超过只在回执里提醒。
@@ -702,7 +705,10 @@ replace / remove 可以直接给 id 代替 oldText（旧图关系的 link/unlink
    - 入库是显式的（没有后台扫描）：同路径同内容再入库不写任何字节；同路径新内容是**换代**
      （旧块删掉、边同事务清掉、旧块 id 留墓碑）。删除与换代都保持「悬空引用 == 0」这条不变量。
    - 检索默认是**词法**的：中文按字符二元组（bigram）展开、拉丁词与数字整词保留，排序用
-     BM25（k1=1.2 / b=0.75），正文与块头两路各自归一化后加权（0.75 / 0.25）。
+     BM25（k1=1.2 / b=0.75），正文与块头两路各自归一化后加权：正文 0.75；块头从 0.25 起，
+     按「查询词落在块头里的比例」最高加到 0.60 —— 查文档主题时块头几乎全命中，权重跟着升；
+     查正文里的一句话时块头只碰上一两个常用词，就仍按 0.25 算。上限刻意压在 0.75 以下：
+     块头再齐也不反压正文整路命中（单测钉住这条方向）。
      显式配 embedding（远端 /embeddings、本机推理服务或 mode:'local'）后升级成 SQLite
      混合检索：词法 + 向量余弦按 hybrid 权重融合。向量先走 ANN（纯 JS HNSW）取候选，
      再按库里的原始向量精确重算；索引缺失 / 损坏 / 超规模时退回精确扫描。selector.mode:'llm'
@@ -730,7 +736,7 @@ replace / remove 可以直接给 id 代替 oldText（旧图关系的 link/unlink
       kb-ingest({ ai:true, aiModel? }) 才走模型：chunking 让模型只给「哪些小节并成一块」的
       分组，正文仍按原文偏移 source.slice 切出，不改写、不删字；summary 生成摘要另存
       summaries 表，不替代原文块，检索命中摘要会带来源块 id。aiEstimate:true 只预估
-      批数 / 调用数与预算，不调用模型；超预算直接拒绝；单次有 maxCallsPerRun，到顶返回
+      批数 / 调用数，不调用模型；不再按总调用预算拒绝，单次最多 maxCallsPerRun 次，到顶返回
       paused + stateKey，aiResume:true 续跑。任一次调用失败 / 超时都按确定性切块回退
       （degraded 计数），不会让入库失败在半路。
     - **千万字长篇**：单文件上限 2 MB（约 60 万汉字），先按卷 / 章切成多个文件入库；
@@ -773,9 +779,9 @@ replace / remove 可以直接给 id 代替 oldText（旧图关系的 link/unlink
    所以热层被挤空、critical 沉到归档之后，门控照样认得出它。
    配额上与 read 带 query **共用同一条界**（初查 / 细化各一次）：换一个入口不该换来额外的
    检索次数；只有真的下探了才再吃一档 kb 配额。
-   什么时候仍该直接用 read / kb-search：只想要记忆层（或只要台账 / 归档、要看现状）时用
-   read；已经知道要查来源原文、也不怕多花一次配额时用 kb-search。recall 是「不知道该查
-   哪边」时的默认入口，不是它们的替代品。
+   什么时候直接查：只想要记忆层（台账 / 归档 / 现状）用 read；要外部原文、出处、文档
+   依据，直接 kb-search（词法；配额被挡会说明，不等于库里没有）。recall 是「不知道该查
+   哪边」时的默认入口，优先用它，但它不是 read / kb-search 的替代品。
 
 写入（action: add / replace / remove）
 - add     新记一条：content 要一两句、自包含，下次不看上下文也读得懂。
@@ -871,9 +877,10 @@ purpose:'作为版式参考', source:['9-15文以载道.md'] })。
   它只定序、不参与取舍：critical 不会被一条新的 normal 挤下去。同一事实的两版并存时，
   后写的那版就是当前事实，所以它排在前（这是量到增益才落的那一项：改造前 latest@1 是 0/4，
   落地后 4/4）。时间戳解析不出来的条目排在**同重要度的最后**，不会被当成最新。
-- 没有 lastAccessAt（上次取用）：现在的次序用的是**写入时刻**（updatedAt），不是取用时刻；
-  记录取用时刻会**让 read 变成写操作**，而「读不写盘」是被面板、只读探针与真库对照共同
-  依赖的性质。将来若要拿它做别的（比如「很久没被用过的先下沉」），那是另一条链，得先量。
+- 没有 lastAccessAt（上次取用）：读取与下沉用的都是**写入时刻**（updatedAt），不是取用时刻
+  —— 下沉是读取次序的逆序，改过的条目因此晚一点被忘掉。记录取用时刻会**让 read 变成写
+  操作**，而「读不写盘」是被面板、只读探针与真库对照共同依赖的性质；要拿「很久没被用过」
+  做下沉依据，那是另一条链，得先把写盘这条代价量清。
 
 每回合配额
 - 一个回合里第一次带 query 的记忆检索、后续的换词细化、**知识库（kb）检索**、知识块
@@ -928,59 +935,33 @@ mnemon 关掉之后，原来存在它那里的记忆可以整批搬过来：
   node scripts/migrate-mnemon.mjs --dry-run
   node scripts/migrate-mnemon.mjs`,
 
-    search: `检索与结果解析（office_web_search / office_web_fetch / office_search_run / office_search_dispatch / office_parse_findings）
+    search: `检索与结果解析（宿主 web_search / web_fetch + office_search_dispatch 一条工具三种用法）
 
-办公模式自带联网检索（第六十五轮起默认顺序 deepseek-api → seam → 免 Key 抓取）
-- 查一个事实点：office_web_search({ queries: [...] })；打开一个页面：office_web_fetch({ url })。
-  默认先走 **DeepSeek Search API 直连**（一次请求直接拿结果，不跑辅助模型；结果自带摘要），
-  再退到宿主的 web 服务，最后走插件的免 Key 抓取（DuckDuckGo HTML 结果页 / 自建 SearXNG）。
-  都不依赖宿主的联网工具，也不走 Tavily 这类要 Key 的三方 API。来源直接回到对话，不落盘。
-- 要让材料落盘可复核、或要按渠道覆盖，走 office_search_run / 渠道覆盖检索。通道有多条，
-  按顺序自动挑或者由你点名：
-  deepseek-api=DeepSeek Search API 直连（默认第一，要 DEEPSEEK_API_KEY）/
-  seam=宿主 web 服务 / duckduckgo=免 Key 抓取 / searxng=自建实例（免 Key）/
-  openai=OpenAI 兼容 / tavily / brave / bocha=博查（中文长尾好）/ exa / serper=Google 结果代理。
-  auto（默认）按 providerOrder 依次试，第一条成功的就用它；三方检索 API 不在默认顺序里，
-  要用就显式点名（office_search_run({ provider:'bocha' })）或在设置页加回 providerOrder。
-- 出口要走代理：设置页「检索编排 → 出口代理」填 http://127.0.0.1:7897 这样的地址。
-  优先装成**只影响本插件**的分派器（改设置当场生效）；拿不到 undici 的部署退回
-  「整个进程」的环境变量那条路（那种情况下清空要重启 DSH，代理值也会进 process.env）。
-  两条路都让回环地址直连（自建 SearXNG 走 127.0.0.1 不受影响）。
-  宿主接缝那一侧不归它管：要让宿主的联网也走代理，得在启动 DSH 前设 HTTPS_PROXY。
-  office_help({topic:'search'}) 的末尾会给一行运行期实况。
-- 只查一两个事实点：office_search_run({ queries: [...] })。一轮直查，
-  来源与摘录写进 .office/search/<slug>/run.md，聊天里只回一份紧凑清单。
-- **站点优先**（第三十四轮）：设置页「检索编排 → 站点清单」按类型维护一批站点
-  （学术 / 图书 / 代码 / 自定义；内置 arXiv、Google 学术、知网、CrossRef、Open Library、
-  GitHub、Stack Overflow 等，影子图书馆类只进目录、默认关闭）。开启后检索先把查询
-  **限定到清单站点**，命中的来源排在前面并按类型汇总；限定一无所获（被墙 / 没收录）时
-  退回不限定来源的泛搜，并在反馈里点名哪些站点空手。按次点名：
-  office_web_search({ queries: [...], sites: 'academic' }) 或 sites: ['arxiv.org','github.com']；
-  sites: false = 本次不限定。清单里的空手站点不等于「这个题目没有资料」。
-- 取回来的网页**先过预处理**再进上下文（去脚本样式、去导航与样板、挑主容器、丢样板行、去重），
-  结果文件与反馈里会给出「几页、原文多少字符 → 洗完多少、丢了多少行」。判错时用
-  preprocess:'off' / 'plain' 退回原样（设置页里的 search.preprocess.mode 是默认值）。
-- 来源本身是 **PDF**（题库、期刊、机构站点上很常见）时，正文交给 office.pdf 抽文本，
-  不做网页预处理，反馈与结果文件里会点明「PDF 来源 N 条」。体积超上限（默认 24 MB）是
-  直接放弃而不是截断 —— 截断的 PDF 抽不出文本；抽不出文本的多半是扫描件，那种要
-  用 office.pdf.pages() 渲染成图再看。标着 PDF 而内容其实是 HTML 错误页时按
-  「不支持的类型」报（不会误导成去装引擎）；notice 里的页数是**抽到了几页**，不是总页数。
-- 要按渠道逐项覆盖（下一条的分流规则）：走下面两步走。
+快查走宿主工具
+- 查一个事实点：web_search({ queries: [...] })；打开一个页面：web_fetch({ url })。
+  都不落盘；抓不到时看它给的分类，换时间 / 换来源，或去设置页「检索编排 → 出口代理」填代理。
+- 插件自己的检索通道仍在，但只经 office_search_dispatch 暴露（设置页仍可配 Key、
+  通道顺序与站点清单）。
 
-两步走：派工与解析，顺序不要颠倒
-1. office_search_dispatch({ topic, type?, audience? })
-   给 topic 就自动按内容类型出提纲（brief.md 落盘，渠道分流规则与固定要求都在
-   文件里，可审计可复用）并逐渠道执行；briefPath 可复用上一轮的提纲重跑或改渠道，
-   outputPaths 不给就按渠道数自动生成。
-   type 可选 hotspot（热点）/ knowledge（知识）/ manual（手册）/ mixed；
-   省略时按主题文字自动判断。组合里有子代理服务时派子代理（每个渠道一个，
-   各自用 office_web_search / office_web_fetch 抓网页）；没有时自动改用
-   插件的内置检索通道，在进程内跑同样的渠道，结果文件同一种格式。
-   材料都只落盘，主上下文不会被搜索结果灌满。
-2. office_parse_findings({ paths, type?, topic?, draft? })
-   把结果文件读成摘要：按渠道归类、算来源覆盖度、标出只有单一来源背书
-   与没带 URL 的条目。摘要是几十行，不是整页原文。
-   给了 draft（产物正文，md / txt）还会做**句级引用审计** —— 见下面「引用纪律」。
+office_search_dispatch 按参数自动分派三种用法
+- queries（1-5 条）直查：不起子代理、不读提纲，来源与摘录落到
+  .office/search/<slug>/run.md，聊天里只回紧凑清单。通道按 providerOrder 依次试
+  （deepseek-api → seam → duckduckgo → searxng），也可用 provider 点名（bocha 中文好 /
+  serper 就是 Google …，三方 API 不在默认顺序里）；preprocess 改正文预处理强度；
+  sites 按类型或域名限定站点（false = 不限定）；来源是 PDF 时正文交给 office.pdf 抽文本。
+- topic 渠道覆盖：自动按内容类型出提纲（brief.md 落盘，可审计可复用）并逐渠道执行；
+  briefPath 复用上一轮提纲，outputPaths 不给就按渠道数自动生成。组合里有子代理服务
+  就派子代理（每个渠道一个，用宿主 web_search / web_fetch 抓）；没有时自动改用内置
+  通道，在进程内跑同样的渠道，结果文件同一种格式。材料只落盘，主上下文不被灌满。
+- paths 读回：把结果文件读成摘要（按渠道归类、算来源覆盖度、标单一来源与没带 URL 的
+  条目），给 draft 还会做句级引用审计。
+- 站点优先（第三十四轮）：设置页「检索编排 → 站点清单」按类型维护站点（学术 / 图书 /
+  代码；内置 arXiv、Google 学术、知网、CrossRef、Open Library、GitHub、Stack Overflow
+  等）。限定一无所获时退回泛搜并点名空手站点 —— 空手不等于「这个题目没有资料」。
+- 取回的网页先过预处理再进上下文，结果里给出「几页、原文多少字符 → 洗完多少」；
+  preprocess:'off' / 'plain' 可退回原样。PDF 来源由 office.pdf 抽文本，不做网页预处理。
+- 细节（通道实现、子代理白名单、内置检索参数、够了的标准）用
+  office_help({ topic:'search', detail: true })。
 
 引用纪律（第五十七轮 19-8 的 P2-9）
 - 产物写完之后，把**正文**（Markdown / 纯文本）当 draft 传进来，插件逐句对账：
@@ -1036,13 +1017,13 @@ mnemon 关掉之后，原来存在它那里的记忆可以整批搬过来：
   要更强的覆盖就开子代理（组合里有 subagents 服务）或按提纲手工补查。
 
 子代理的工具面（极简，只有这五个）
-- 检索：office_web_search（插件的免 Key 抓取搜索）
-- 取正文：office_web_fetch（PDF 由 office.pdf 抽文本）
+- 检索：web_search（宿主 web 工具）
+- 取正文：web_fetch（宿主 web 工具；PDF 由 office.pdf 抽文本）
 - 读：read（文本）、read_image（图表 / 截图 / 扫描件）
 - 写：write（唯一交付方式）
 刻意不给：edit / glob / grep（只写自己的结果文件，不用改文件或找文件）、
 office_help / office_run / office_memory（不生成文档）、bash / pwsh（不执行命令）、
-子代理与任务板（不派活）、宿主的 web_search / web_fetch（preset 不声明 tool-web）。
+子代理与任务板（不派活）。
 裁剪靠 toolFilter.allow 白名单（子代理默认继承父方组装），
 用白名单而不是黑名单：以后新装的工具也不会悄悄漏给子代理。
 
@@ -1351,7 +1332,7 @@ PDF 正文读不出来：要文字用 office.pdf.text，要画面用 pages。
     会进台账的 source。
 - office.image.info(path) → { ok, path, bytes, mime, ext, width, height, aspectRatio, sha256,
     insertableInWord, insertableInPpt }；读不到 / 不是位图回 { ok:false, reason }，不抛。
-    只按魔数认 PNG / JPEG / GIF / WebP；嵌 Word 前先确认 insertableInWord。
+    只按魔数认 PNG / JPEG / GIF / WebP / AVIF；嵌 Word 前先确认 insertableInWord（Word 只吃 PNG / JPEG）。
 - await office.image.fromPage(url, { limit?, minWidth? })
     → { ok, url, finalUrl, title, count, results, skipped, hint }。候选与 search 同构，
       直接交给 fetch；og:image 优先，srcset / 懒加载属性也认；网页图许可未知，发布前自己核对。
@@ -1392,8 +1373,8 @@ office_run({ keepCache:false }) 或 office.cache.clear() 才整目录清空。
     settings: `设置界面（Settings > 插件 > 办公模式 / 记忆系统），同一个命名空间 dsh-office-mode
 
 「办公模式」页
-- 工具开关：office_help / office_run / office_memory / office_search_run /
-  office_search_dispatch / office_parse_findings
+- 工具开关：office_help / office_run / office_memory / office_search_dispatch
+  （宿主 web_search / web_fetch 属于宿主 web 插件，不在这一页）
   关掉的工具不出现在模型面前，也不占每次请求的 schema 开销；改完即时生效。
 - 办公模式插件：列的是办公 preset 自己声明的插件行（读 preset 文件本身），开关直接回写
   那一行的 disabled（preset 真源 + profile 侧已有的覆盖行），写前自动落备份。
@@ -1417,7 +1398,7 @@ office_run({ keepCache:false }) 或 office.cache.clear() 才整目录清空。
 所有数值参数都有上下界：设置页挡一道、运行期再收敛一次，写坏配置不会让插件崩。
 宿主没有设置能力时这两页自动不出现，其余功能不受影响。
 完整清单（每个参数的含义与默认值）用 office_help({ topic:'settings', detail:true })。`,
-    memory: `办公记忆（office_memory）—— 三层，跨会话保留在会话工作目录的 .office/memory/
+    memory: `办公记忆（office_memory）—— 三层记忆 + 知识库（kb），跨会话保留在会话工作目录的 .office/memory/
 
 - 热记忆（layer:'hot'）：用户偏好与项目约定，动笔前照它办。真源是 memory.json；
   USER.md / MEMORY.md 是它的投影，只能经 office_memory 改（直接编辑会被覆盖）。
@@ -1434,7 +1415,7 @@ office_run({ keepCache:false }) 或 office.cache.clear() 才整目录清空。
     带 query 是检索（按命中词占比分档，占每回合配额）；不带 query 是看现状。
     给 tags / entities 就是**分区**（硬过滤：只出**声明过**这些标签 / 实体的条目，
     台账按 theme 算；三层各自过滤；entities 只是条目字段，不再有实体视图）。细节见全文层。
-找资料（记忆 + 知识库）用 office_memory({ action:'recall', query })：统一入口 —— 插件先查记忆层，
+找资料 / 出处 / 原文先用 office_memory({ action:'recall', query })：统一入口 —— 插件先查记忆层，
     按「命中数 / 查询词覆盖 / 最高重要度」判够不够答，不够才下探 kb，并在回执首行自报路由。
     它与 read 带 query 共用同一条每回合配额；真的下探了才再吃一档「知识块检索」配额，
     被挡住时如实写「未下探」并给出真的能走的那条路。
@@ -1445,7 +1426,7 @@ office_run({ keepCache:false }) 或 office.cache.clear() 才整目录清空。
 只记：用户说过的偏好、纠正、要求「记住」的事；稳定的项目约定与环境事实；踩过的坑。
 不记：检索结果原文、一次性进度、自己的推测与复述、刚从记忆里读出来的东西。
 记完一句说明即可，不要把条目整段念给用户听。
-知识库 kb（.office/kb/）装的是外部原文的块 + 字符区间，不是结论；找来源用 kb-search
+知识库 kb（.office/kb/）装的是外部原文的块 + 字符区间，不是结论；已知要找哪份来源就直接 kb-search
 （**词法**检索：中文 bigram + BM25，语义改写召不回；零重叠就弃答 —— 查不到就换更贴近原文的
 词，别换工具重复检索），逐字引用走 kb-read（有界），入库 kb-ingest（tier: user / verified /
 unverified，单源 unverified 永不进热记忆；scope 可指定 workspace / global），删除 kb-drop
@@ -1458,74 +1439,49 @@ unverified，单源 unverified 永不进热记忆；scope 可指定 workspace / 
 （常开全局根），或单条写 scope:'global'；全局根默认在 $DSH_HOME/.office/memory。
 细节（范围与层开关、召回质量、每回合配额、面板、与 mnemon 的差别、迁移映射）用
 office_help({ topic:'memory', detail: true })。`,
-    search: `检索（office_web_search / office_web_fetch / office_search_run / 三步走）
+    search: `检索（宿主 web_search / web_fetch + office_search_dispatch 三种用法）
 
-办公模式自带网页抓取通道（免 Key，preset 不声明宿主的 tool-web）：
-查一个事实点 office_web_search({ queries })，打开一个页面 office_web_fetch({ url })，
-都不落盘、不走 Tavily 这类要 Key 的三方 API；
-直查与渠道覆盖：auto 按顺序自动挑（deepseek-api 直连 → 宿主 web 服务 → 免 Key 抓取），
-也可以用 provider 参数点名（bocha 中文好 / serper 就是 Google …，三方 API 不在默认顺序里）。
-取回来的网页先过预处理（去导航与样板），preprocess 参数可按次改强度；来源是 PDF 时
-正文交给 office.pdf 抽文本。出口要走代理在设置页「检索编排 → 出口代理」填。
-
-- 只查一两个事实点、要落盘：office_search_run({ queries: [...] }) —— 一轮直查，来源与摘录
-  落 .office/search/，聊天里只回紧凑清单；写进文档前按 URL 核对。
-- 要按渠道逐项覆盖：两步走，顺序不要颠倒
-  1. office_search_dispatch({ topic, type?, audience? }) 自动出提纲（brief.md 落盘，可审计
-     可复用）并逐渠道执行；briefPath 可复用上一轮提纲，outputPaths 不给就自动生成。
-     type：hotspot（热点）/ knowledge（知识）/ manual（手册）/ mixed（判不准）
-     有子代理服务就派子代理（用 office_web_search / office_web_fetch 抓网页）；否则自动走
-     内置通道，并在反馈里说一次原因（那是装配期就知道的事实，不是错误 —— 不用绕路去派
-     spawn_teammate）。结果文件格式一样。材料只落盘，不进主上下文。
-  2. office_parse_findings({ paths, type?, topic?, draft? }) 读成摘要（按渠道归类、算来源
-     覆盖度、标出单一来源与没带 URL 的条目）；给了 draft（产物正文 md / txt）还会做
-     **句级引用审计**：事实句没出处、或地址对不上本次材料，都当场点名且 ok:false。
-- 派工反馈说「N 个渠道空手而归 / 一条来源都没拿到」时，那是**通道没通**，不是「这个题目
-  没有资料」；摘要里的「未找到」不算结论（「到手结论 0 条 + 空手渠道 N 个」就是这个形状）。
-  先 office_search_run 直查一轮确认哪条通道是活的，或在设置页配出口代理，再重新派工。
-- 站点优先（第三十四轮）：设置页按类型维护站点清单（学术 / 图书 / 代码），检索先限定到
-  清单站点、命中排前并按类型汇总；限定全空时退回泛搜并点名空手站点。按次点名用
-  sites: 'academic' / ['arxiv.org'] / false。
-- 分流规则（固定）：热点 = 权威媒体 + 社交平台；知识 = 百科，需要更深下沉到文献；
-  手册 = 只认官方文档；**任何类型都先泛搜一轮**找准关键词与分歧。
-- 平台渠道用 site: 限定（如 site:v2ex.com 查询）；时间词写进查询，旧文按日期筛掉。
-- 茧房效应就来自只用一个渠道定结论 —— 规则写死在插件里，不要跳过渠道覆盖。
-- 通道报错时看它给的**分类**，四类修法不同：**配置缺失**（去设置页配 Key 与端点）；
-  **网络出口不可达**（连不上/超时/5xx —— 换时间、换出口，或在设置页配出口代理）；
-  **目标站拒绝**（401/403/429/451、区域封锁页、人机校验页、页面不存在 —— **换一个来源，
-  别重试同一个地址**）；**没拿到结果**（换关键词或换角度）。取正文失败会按分类计数报出来。
-- **HTTP 200 也可能是失败**：区域封锁页、拦截页、登录墙常常连状态码都是 200。
-  插件已做内容级哨兵，被判失败的那一条不要当正文用，也不要拿它当「这个站点没有内容」。
-细节（通道实现、子代理白名单、内置检索参数、够了的标准）用
-office_help({ topic:'search', detail: true })。`,
+快查：web_search({ queries })、web_fetch({ url }) —— 不落盘、不起子代理。
+落盘与覆盖都走 office_search_dispatch：
+- queries：直查 1-5 条，来源与摘录落 .office/search/，只回紧凑清单；provider 点名通道、
+  preprocess 改预处理强度、sites 限定站点；PDF 来源由 office.pdf 抽文本。
+- topic：自动出提纲（brief.md）并逐渠道执行；有子代理就派（用 web_search / web_fetch），
+  否则走内置通道；材料只落盘。type：hotspot / knowledge / manual / mixed。
+- paths：把结果文件读成摘要（渠道归类、覆盖度、单一来源、缺 URL）；给 draft 做句级引用审计。
+- 泛搜先定位：任何类型都先做一轮不限定来源的泛搜找关键词与分歧点；只用一个渠道就下
+  结论是茧房，补渠道再定稿。
+派工说「渠道空手 / 一条来源都没拿到」＝通道没通，不是没资料：先 queries 直查一轮确认
+哪条通道活着，或配出口代理再派工。
+通道报错看分类：配置缺失 / 出口不可达 / 目标站拒绝（换来源）/ 没拿到结果（换关键词）。
+HTTP 200 也可能是拦截页，别当正文。
+细节用 office_help({ topic:'search', detail: true })。`,
 };
 
 /** 默认层的索引短语（全文层那份在 indexText() 里）。 */
 const COMPACT_INDEX = `办公模式能力索引（默认只给一行摘要；要细节传 detail:true）
 
-- word：Word 文档（.docx）—— 生成 / 读取 / 批量改写：封面、标题层级、列表、引用、表格、图片与多图网格（builder.images）、公式、页码、目录
-- excel：Excel 工作簿（.xlsx）—— 表格、公式、统计、条件格式、原生图表（sheet.chart）、原生图片（sheet.image，PNG/JPEG）
-- ppt：演示文稿（.pptx）—— 版式助手、图片、生成后审阅与就地微调
-- tex：LaTeX 学位论文（thuthesis）—— 生成源码并编译 PDF
-- pdf：PDF（.pdf，只读）—— 先 info 判断文本层，文本型抽文字、图像型渲染成页图再 read_image
-- python：Python 计算与绘图—— 科学计算、画图，图直接嵌进 Word / PPT
-- av：音频与视频的内容提取—— 录音 / 视频转文字（带时间戳），视频按时间点抽帧给 read_image
-- run：office_run 批处理脚本怎么用
+- word：Word（.docx）生成 / 读取 / 批量改写：标题、列表、表格、图片、公式、页码、目录
+- excel：Excel（.xlsx）：公式、统计、条件格式、原生图表 / 图片
+- ppt：演示文稿（.pptx）：版式、图片、生成后审阅与就地微调
+- tex：LaTeX 学位论文（thuthesis）：源码并编译 PDF
+- pdf：PDF（只读）：先 info 看文本层；文本型抽字、图像型渲染页图
+- python：Python 计算与绘图（图可嵌 Word / PPT）
+- av：音频 / 视频转文字（带时间戳）与按时间点抽帧
+- run：office_run 批处理脚本写法
 - files：文件读写与批量替换
 - archive：zip / gz / zst 归档与会话导出怎么读（office.archive）
-- preview：把自家 docx / xlsx / pptx 渲染成页面图或 PDF（office.preview）
-- convert：文档互转与统一出 PDF（office.convert）—— md / docx / tex 互转，tex / Office 三件套与老格式 / OpenDocument 都能出 PDF
-- image：配图（office.image）—— 元信息 / 免 Key 图库检索 / 网页选图 / 抽文档内嵌图 / 取图 / 署名（credit）
-- writing：写作规划与自检（office.writing）—— 按难度 / 读者收益分篇幅、逐节写法、句长 / 套话 / 锚点 / 让步自检
+- preview：docx / xlsx / pptx 渲染成页面图或 PDF
+- convert：文档互转（md / docx / tex）与统一出 PDF
+- image：配图：元信息、图库检索、网页选图、抽内嵌图、署名
+- writing：写作规划与自检（篇幅 / 句长 / 套话 / 锚点）
 - cache：中间产物目录与清理规则
-- memory：三层记忆（热记忆 / 台账 / 归档）+ 知识库 kb（入库 / 检索 / 按块读）怎么读写、记什么不记什么
-- search：联网检索（内置通道 / 三步走 / 渠道分流规则 / 结果解析）
+- memory：三层记忆与知识库（入库 / 检索 / 按块读）
+- search：检索（快查 web_search / web_fetch；落盘与渠道覆盖 office_search_dispatch）
 - settings：设置界面（工具开关与参数）
-- theme：视觉主题（默认 plain 素色，无背景填充）
-- guide：说话与做事的方式（第一次进入办公模式建议读一遍）
+- theme：视觉主题（默认 plain）
+- guide：说话与做事的方式（建议先读一遍）
 
-查详情：office_help({ topic: 'word' }) 这样传话题名；要看例子与全部解释再加 detail:true。
-传错话题时这份索引会原样退回，一次调用就能自我纠正。`;
+查详情：office_help({ topic: 'word' })；要例子与全部解释加 detail:true。传错话题会退回本索引。`;
 
 /** 默认层的 guide（全文层是 OFFICE_GUIDE，约 9.4 KB —— 第六十轮实测 9,373 B）。 */
 const COMPACT_GUIDE = `办公模式的工作方式（默认层；完整版 office_help({ topic:'guide', detail:true })）
@@ -1548,7 +1504,7 @@ Python：算数、统计、画图用 office.python.run（先 office.python.check
 音频与视频：先 office.av.check() 看 ffmpeg 与本机 SenseVoice 在不在，再用
 office.av.extract（视频：逐字稿 + 抽帧）或 office.av.transcribe（只要文字）；
 长逐字稿给 out 落成文件再 read，抽出来的帧逐张 read_image。
-检索：一两个事实点走 office_search_run；要渠道覆盖走 brief → dispatch → parse_findings。
+检索：快查 web_search / web_fetch；落盘直查与渠道覆盖用 office_search_dispatch。
 记忆：热记忆动笔前照办、台账由 office_run 自动记、归档按需检索；office_help 末尾会带
 一份热记忆投影，所以平常不用特意 read；用户说明偏好或纠正你时当场记一条。
 文件路径原样引用，方便用户打开。`;
@@ -1594,8 +1550,8 @@ ${lines.join('\n')}
 - cache：中间产物与清理规则（跨调用保留、可命中复用）
 - memory：三层办公记忆（热记忆 / 台账 / 归档）与知识库 kb 怎么读写、记什么不记什么，
   以及记忆范围、来源三档、召回质量、每回合配额、备份迁移与浏览面板
-- theme：视觉主题（默认 plain 素色，无背景填充）
-- search：联网检索（内置通道 / 三步走 / 渠道分流规则 / 结果解析）
+- theme：视觉主题（默认 plain）
+- search：检索（快查 web_search / web_fetch；落盘与渠道覆盖 office_search_dispatch）
 - settings：设置界面（工具开关与参数调节）
 
 查详情：office_help({ topic: 'word' }) 这样传话题名。`;

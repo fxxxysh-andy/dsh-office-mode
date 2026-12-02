@@ -29,11 +29,16 @@ export const SERVER_SCRIPT = fileURLToPath(new URL('./kb-local-embed-server.py',
 
 export const DEFAULT_LOCAL_EMBEDDING = {
     enabled: false,
+    // auto：模型是标准 BERT（bge-small-zh 就是）时走 NumPy 手写前向 —— 启动约 0.5 秒、
+    // RSS 约 125MB，单条慢 2–4 倍；其它结构自动退回 torch（第一百二十一轮）。
+    backend: 'auto',
     command: '',
     modelDir: '',
     idleTimeoutMs: 120_000,
     maxRssMb: 600,
-    startupTimeoutMs: 60_000,
+    // 冷启动实测 45–120 秒（和别的重活抢 CPU 时更久）。60 秒会把已经快就绪的进程杀掉，
+    // 下一次检索重新起、重新超时 —— 永远等不到就绪行（第一百一十九轮）。
+    startupTimeoutMs: 180_000,
     maxLength: 256,
     threads: 2,
 };
@@ -44,6 +49,7 @@ export function normalizeLocalEmbeddingConfig(raw = {}) {
     const clamp = (value, fallback, min, max) => (Number.isFinite(value) ? Math.min(max, Math.max(min, Math.trunc(value))) : fallback);
     return {
         enabled: source.enabled === true,
+        backend: ['auto', 'numpy', 'torch'].includes(source.backend) ? source.backend : 'auto',
         command: asText(source.command),
         modelDir: asText(source.modelDir),
         idleTimeoutMs: clamp(source.idleTimeoutMs, DEFAULT_LOCAL_EMBEDDING.idleTimeoutMs, 5_000, 3_600_000),
@@ -188,6 +194,7 @@ export function createLocalEmbeddingManager(options = {}) {
     let port = 0;
     let dim = 0;
     let model = LOCAL_EMBEDDING_MODEL;
+    let backend = '';
     let lastError = '';
     let startedAt = 0;
     let lastUsedAt = 0;
@@ -210,6 +217,7 @@ export function createLocalEmbeddingManager(options = {}) {
             port,
             dim,
             model,
+            backend,
             rssMb,
             rssPeakMb,
             restarts,
@@ -319,6 +327,7 @@ export function createLocalEmbeddingManager(options = {}) {
                     '--idle', String(Math.ceil(cfg.idleTimeoutMs / 1000)),
                     '--threads', String(cfg.threads),
                     '--max-length', String(cfg.maxLength),
+                    '--backend', String(cfg.backend),
                 ];
                 const fail = (message) => {
                     if (settled) return;
@@ -342,6 +351,7 @@ export function createLocalEmbeddingManager(options = {}) {
                     processPid = Number.isInteger(Number(info.pid)) && Number(info.pid) > 0 ? Number(info.pid) : (child !== null && Number.isFinite(child.pid) ? child.pid : 0);
                     dim = Number(info.dim) || 0;
                     model = asText(info.model) || LOCAL_EMBEDDING_MODEL;
+                    backend = asText(info.backend);
                     state = 'ready';
                     startedAt = now();
                     lastUsedAt = now();
@@ -399,7 +409,8 @@ export function createLocalEmbeddingManager(options = {}) {
     }
 
     /**
-     * 只等一小会儿：冷启动要 import torch + transformers 再加载权重，本机实测 45–120 秒（机器空闲时约 50 秒，和别的重活抢 CPU 时到过 118 秒），
+     * 只等一小会儿：冷启动要 import torch + transformers 再加载权重，本机实测 45–120 秒（机器空闲时约 50 秒，和别的重活抢 CPU 时到过 118 秒；
+ * 默认启动超时 180 秒，检索这一侧只等 2 秒），
      * 检索不能跟着卡这么久。等不到就返回 { starting:true }，进程继续在后台起，
      * 下一次检索多半就能用；调用方按「这次没有向量」退回词法，并把原因写进回执。
      */

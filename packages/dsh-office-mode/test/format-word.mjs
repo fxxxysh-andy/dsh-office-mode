@@ -696,6 +696,23 @@ checkEqual(reread.theme, 'business', 'read() 反查主题（靠 Heading1 颜色�
 checkEqual(reread.bytes, bytes.length, 'read().bytes');
 checkEqual(reread.format, 'docx', 'read().format');
 
+// read() 必须把语言体检结果带回回执（自动体检接入口）
+{
+    const languageBuilder = create({ title: '语言体检样例', path: 'word-language.docx', footer: false }, env);
+    languageBuilder
+        .heading('语言体检样例', 1)
+        .para('首先，行业正在变化。')
+        .para('其次，竞争者在降价。')
+        .para('此外，客户开始重新比较。')
+        .para('最后，未来一定会更好，让我们共同努力。');
+    languageBuilder.save();
+    const languageReport = read('word-language.docx', env);
+    check(languageReport.language !== null, 'read() 应返回 language 体检结果');
+    check(Array.isArray(languageReport.language.issues), 'language.issues 应是数组');
+    check(languageReport.language.issues.some((issue) => issue.code === 'S6'), '应报出空泛收尾 S6', JSON.stringify(languageReport.language));
+    check(languageReport.warnings.some((line) => line.includes('语言体检')), 'warnings 应带一条语言体检提醒');
+}
+
 // ---------------------------------------------------------------- edit（原地改，一次写盘）
 
 const editReport = edit(SAMPLE, [

@@ -45,6 +45,7 @@ async function check(name, fn) {
 
 // ── 假模型端点：按 prompt 里的小节编号回分组，可按模型名注入失败 ──────────────
 const hits = [];
+const prompts = [];
 const failuresLeft = new Map();
 const server = createServer((req, res) => {
     let raw = '';
@@ -68,6 +69,17 @@ const server = createServer((req, res) => {
         }
         const prompt = String((Array.isArray(body?.messages) ? body.messages : [])
             .find((item) => item?.role === 'user')?.content ?? '');
+        prompts.push(prompt);
+        // 边界协议（只切片）：问的是一个个接缝，答的是等长的 A/B/C 串，不是分组。
+        if (prompt.includes('⟦边界⟧')) {
+            const windows = [...prompt.matchAll(/^\[(\d+)\]/gm)].length;
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({
+                model,
+                choices: [{ message: { content: JSON.stringify({ choices: 'B'.repeat(windows) }) }, finish_reason: 'stop' }],
+            }));
+            return;
+        }
         const numbers = [...prompt.matchAll(/^\[(\d+)\] /gm)].map((match) => Number(match[1]));
         const unitCount = numbers.length === 0 ? 0 : Math.max(...numbers) + 1;
         const groups = [];
@@ -283,6 +295,76 @@ await check('AI 未启用：ai:true 明确拒绝；aiEstimate 只预检、不调
         assert.equal(hits.length, before, '预检与拒绝都不得发模型请求');
         const list = await memory.kbList();
         assert.equal(list.total, 0, '预检不得落库');
+    } finally {
+        await rm(base, { recursive: true, force: true });
+    }
+});
+
+await check('预估回执：只切片写明边界窗口与 models.dev 金额；未收录模型如实说金额未知（R2/R8/R10）', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'kbai-estimate-price-'));
+    try {
+        const root = join(base, 'work');
+        await mkdir(root, { recursive: true });
+        await writeFile(join(root, '预估.md'), longText('预估').repeat(2));
+        const beforeHits = hits.length;
+
+        const known = memoryConfig(base, { chunking: true, summary: false, model: 'deepseek-flash', provider: 'deepseek' });
+        const memoryKnown = createMemory({ root, memory: known.memory });
+        const estimate = await memoryKnown.kbIngest({ path: '预估.md', ai: true, aiChunking: true, aiSummary: false, aiEstimate: true });
+        assert.equal(estimate.dryRun, true);
+        assert.equal(estimate.estimate.strategy, 'boundary');
+        assert.equal(estimate.estimate.windows, estimate.estimate.baseChunks - 1, '窗口数 = 确定性块数 - 1');
+        assert.equal(estimate.estimate.price.known, true, JSON.stringify(estimate.estimate.price));
+        assert.equal(estimate.estimate.price.provider, 'deepseek');
+        assert.ok(estimate.estimate.price.totalUSD > 0 && estimate.estimate.price.upperUSD >= estimate.estimate.price.totalUSD);
+        assert.ok(estimate.estimate.price.savingsUSD > 0, '系统提示可命中前缀缓存，应算出省下的钱');
+        assert.ok(estimate.estimate.estimatedInputTokens < estimate.estimate.chars * 0.6, '只切片的输入额应当远小于整篇');
+
+        const rendered = renderKbIngest(estimate);
+        assert.match(rendered, /方式：边界微调（只发 \d+ 个边界窗口，不发整篇正文）/);
+        assert.match(rendered, /预计花费约 \$0\./, rendered);
+        assert.match(rendered, /价格：models\.dev \/ /, rendered);
+
+        const unknown = memoryConfig(base, { chunking: true, summary: false, model: 'no-such-model-xyz', provider: '' });
+        const memoryUnknown = createMemory({ root, memory: unknown.memory });
+        const unknownEstimate = await memoryUnknown.kbIngest({ path: '预估.md', ai: true, aiChunking: true, aiSummary: false, aiEstimate: true });
+        assert.equal(unknownEstimate.estimate.price.known, false);
+        assert.match(renderKbIngest(unknownEstimate), /金额未知：models\.dev 的价格表没收录这个模型/);
+        assert.equal(hits.length, beforeHits, '预估不得发模型请求');
+    } finally {
+        await rm(base, { recursive: true, force: true });
+    }
+});
+
+await check('R2 边界窗口端到端：只发窗口不发整篇、块正文逐字是原文、不写摘要（第一百一十四轮）', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'kbai-boundary-'));
+    try {
+        const root = join(base, 'work');
+        await mkdir(root, { recursive: true });
+        // 文档比一次 kb-read 的额度（KB_READ_CHARS=4000）小，才能逐块核对全文；
+        // 但要够长，能切出多个边界、看清「只发接缝」。
+        const text = longText('边界').repeat(2);
+        await writeFile(join(root, '边界.md'), text);
+        const cfg = memoryConfig(base, { chunking: true, summary: false });
+        const memory = createMemory({ root, memory: cfg.memory });
+        const beforeHits = hits.length;
+        const beforePrompts = prompts.length;
+        const result = await memory.kbIngest({ path: '边界.md', ai: true, aiChunking: true, aiSummary: false });
+        assert.equal(result.ai.degraded, 0, '正常回复不该降级：' + JSON.stringify(result.ai.errors ?? []));
+        assert.ok(hits.length - beforeHits >= 2, '长文档应问多个边界，实际 ' + (hits.length - beforeHits));
+        const asked = prompts.slice(beforePrompts).filter((line) => line.includes('⟦边界⟧'));
+        assert.equal(asked.length, hits.length - beforeHits, '边界协议每次调用都只带接缝窗口');
+        for (const line of asked) {
+            assert.ok(line.length < 1_200, '每次只发窗口，不发整篇：' + line.length + ' 字符 vs 正文 ' + text.length);
+            assert.ok(!line.includes(text.slice(0, 120)), '窗口里不该出现整篇开头');
+            assert.match(line, /只回 \{"choices":"…"\}，长度 = \d+/);
+        }
+
+        const read = await memory.kbRead({ id: result.docId });
+        assert.ok(read.chunks.length >= 2, '边界没有挪动时块数不少于确定性切块，实际 ' + read.chunks.length);
+        assertVerbatim(text, read.chunks, 'R2 边界窗口');
+        assert.equal(await memory.kbSummariesCount(), 0, '只切片不请求摘要，就不该写摘要');
+        assert.equal(result.ai.summaries, 0, '只切片不写摘要，回执里的摘要数必须是 0');
     } finally {
         await rm(base, { recursive: true, force: true });
     }

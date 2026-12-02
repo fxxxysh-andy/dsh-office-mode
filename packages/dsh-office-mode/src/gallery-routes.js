@@ -29,6 +29,7 @@ const MEDIA_TYPES = {
     jpg: 'image/jpeg',
     gif: 'image/gif',
     webp: 'image/webp',
+    avif: 'image/avif',
 };
 
 function asText(value) {
@@ -206,6 +207,7 @@ export function createGalleryHandler(options = {}) {
                 favorite: boolOf(url.searchParams.get('favorite')),
                 allowUpload: boolOf(url.searchParams.get('allowUpload')),
                 limit: Number.parseInt(asText(url.searchParams.get('limit')), 10) || 30,
+                offset: Number.parseInt(asText(url.searchParams.get('offset')), 10) || 0,
             });
             send(res, result.ok ? 200 : 400, result);
             return;
@@ -344,6 +346,14 @@ export function createGalleryHandler(options = {}) {
             return;
         }
 
+        if (action === 'convert-avif') {
+            const converted = await gallery.convertAvifItems({
+                ids: Array.isArray(body.ids) ? body.ids : [],
+            });
+            send(res, converted.ok ? 200 : 400, converted);
+            return;
+        }
+
         if (action === 'vectors') {
             const vectors = await gallery.ensureVectors({
                 ids: Array.isArray(body.ids) ? body.ids : null,
@@ -359,7 +369,7 @@ export function createGalleryHandler(options = {}) {
         send(res, 400, {
             ok: false,
             error: '不认识的 action：' + (action === '' ? '（空）' : action),
-            actions: ['add', 'manual', 'remove', 'folder-create', 'folder-rename', 'folder-remove', 'describe', 'probe', 'vectors'],
+            actions: ['add', 'manual', 'remove', 'folder-create', 'folder-rename', 'folder-remove', 'describe', 'probe', 'vectors', 'convert-avif'],
         });
     }
 

@@ -95,6 +95,15 @@ export const KB_SEARCH_CHUNKS = 2000;
 export const KB_BM25 = { k1: 1.2, b: 0.75 };
 /** 多路融合的权重：正文为主、块头为辅。 */
 export const KB_ROUTE_WEIGHTS = { text: 0.75, head: 0.25 };
+/**
+ * 块头的自适应加档：查询词在块头里越齐，块头这一路的权重越高（0.25 → 0.60）。
+ *
+ * 固定的 0.25 对两类查询都不够好：查文档主题时块头（标题路径）几乎命中整句，却只
+ * 占四分之一；查正文里的一句话时块头往往只碰上一两个常用词，却仍拿 0.25 把弱命中的块
+ * 往前挤。按「命中查询词的块头比例」给块头加档，等于让块头只在它确实答得上话时说话。
+ * 上限 0.60 是刻意的：正文整路命中仍是 0.75，块头不得反压正文（契约有单测）。
+ */
+export const KB_HEAD_ADAPTIVE = 0.35;
 /** 一条命中给多少字符的预览（块正文由 kb-read 按需整块读）。 */
 export const KB_HIT_PREVIEW = 280;
 
@@ -576,12 +585,29 @@ export function kbTerms(text) {
 }
 
 /**
+ * 查询的「短语臂」：只有带编号/标点的多词查询才给，否则返回空串。
+ *
+ * 「练习 2.2.1」这类查询按 token OR 会被 2.2.1 的高频（大量块头都有 2.2.1）
+ * 与「练习」这类高频词稀释，真正的习题块反而排不上来。把整串 token 当一个
+ * 短语去匹配，能让相邻编号的精确命中单独计分。普通中文查询不加这一臂，避免
+ * 整句短语把长尾命中一刀切掉（第一百二十三轮，session13 的 2.2.1 漏召回）。
+ */
+export function kbPhraseOf(text, { maxTerms = 16 } = {}) {
+    const terms = kbTerms(text);
+    if (terms.length < 2 || terms.length > maxTerms) return '';
+    const joined = terms.join(' ');
+    return /[0-9._\-/:]/.test(joined) ? joined : '';
+}
+
+/**
  * 一个字段上的 BM25 原始分。
  *
  * 多路融合**必须**先各自算原始分再归一化：两路的量纲不同（正文长、块头短），
  * 直接相加等于让短的那一路凭词频饱和把长的那一路盖掉。
  */
 function bm25Scores(texts, terms, { k1 = KB_BM25.k1, b = KB_BM25.b } = {}) {
+    // 返回 { scores, tokenMaps }：tokenMaps 给 kbRankChunks 算块头覆盖度用，
+    // 省掉第二遍分词（同一份块头会被切成两次就白算了）。
     const wanted = new Set(terms);
     const tfs = texts.map((text) => {
         const map = new Map();
@@ -603,7 +629,7 @@ function bm25Scores(texts, terms, { k1 = KB_BM25.k1, b = KB_BM25.b } = {}) {
         }
     }
     const total_ = texts.length;
-    return tfs.map((tf, index) => {
+    const scores = tfs.map((tf, index) => {
         let score = 0;
         for (const token of wanted) {
             const frequency = tf.get(token) ?? 0;
@@ -615,6 +641,7 @@ function bm25Scores(texts, terms, { k1 = KB_BM25.k1, b = KB_BM25.b } = {}) {
         }
         return score;
     });
+    return { scores, tokenMaps: tfs };
 }
 
 /** 每路归一化到 0..1（除以本路最高分；全 0 时原样返回）。 */
@@ -635,22 +662,45 @@ function normalizeScores(scores) {
  * 「一句都不沾」就是弃答，不许把词表零重叠的块端出来（LongMemEval 的 ABS 口径）。
  * 同分按块 id 定序：块 id 是内容寻址的，所以同一批语料任何时候排出来都一样。
  */
-export function kbRankChunks(chunks, query, { k1 = KB_BM25.k1, b = KB_BM25.b, weights = KB_ROUTE_WEIGHTS } = {}) {
+export function kbRankChunks(chunks, query, {
+    k1 = KB_BM25.k1,
+    b = KB_BM25.b,
+    weights = KB_ROUTE_WEIGHTS,
+    headAdaptive = KB_HEAD_ADAPTIVE,
+} = {}) {
     const list = Array.isArray(chunks) ? chunks : [];
     const terms = kbTerms(query);
     if (terms.length === 0 || list.length === 0) return [];
     const headWeight = weights?.head ?? KB_ROUTE_WEIGHTS.head;
     const textWeight = weights?.text ?? KB_ROUTE_WEIGHTS.text;
-    const textRaw = bm25Scores(list.map((chunk) => chunk.text ?? ''), terms, { k1, b });
-    const headRaw = bm25Scores(list.map((chunk) => chunk.head ?? ''), terms, { k1, b });
+    const textRoute = bm25Scores(list.map((chunk) => chunk.text ?? ''), terms, { k1, b });
+    const headRoute = bm25Scores(list.map((chunk) => chunk.head ?? ''), terms, { k1, b });
+    const textRaw = textRoute.scores;
+    const headRaw = headRoute.scores;
     const textNorm = normalizeScores(textRaw);
     const headNorm = normalizeScores(headRaw);
+    // 块头覆盖度：查询词里有多少个真的出现在这块的块头里。整句都在 → 1，一个都没沾 → 0。
+    const headCoverage = headRoute.tokenMaps.map((map) => {
+        let hit = 0;
+        for (const term of terms) if (map.has(term)) hit += 1;
+        return hit / terms.length;
+    });
+    const phrase = kbPhraseOf(query);
+    const phraseHits = phrase === '' ? null : list.map((chunk) => {
+        const haystack = kbTokens(`${chunk.text ?? ''} ${chunk.head ?? ''}`).join(' ');
+        return haystack.includes(phrase);
+    });
     return list
         .map((chunk, index) => ({
             chunk,
-            score: textWeight * textNorm[index] + headWeight * headNorm[index],
+            // 短语命中单独加一档：归一化后的正文/块头分加起来最高只有 1，精确
+            // 相邻命中的块应当压过只靠高频单 token 堆出来的块。
+            score: textWeight * textNorm[index]
+                + (headWeight + headAdaptive * headCoverage[index]) * headNorm[index]
+                + (phraseHits?.[index] ? 0.3 : 0),
             scoreText: textNorm[index],
-            scoreHead: headNorm[index],
+            scoreHead: (headWeight + headAdaptive * headCoverage[index]) * headNorm[index],
+            phrase: phraseHits?.[index] === true,
             rawText: textRaw[index],
             rawHead: headRaw[index],
         }))

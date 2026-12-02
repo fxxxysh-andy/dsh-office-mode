@@ -14,9 +14,9 @@
  * 第二十九轮起办公 preset 曾声明 tool-web（第三十轮起又收掉了）；本模块**继续存在**，
  * 因为「按渠道覆盖检索、材料落盘再读」和「一个模型工具一把梭」是两件事：
  *
- *   - office_web_search / office_web_fetch 适合查一个事实点、打开一个页面
+ *   - web_search / web_fetch 适合查一个事实点、打开一个页面
  *     （第三十轮新增的两个插件工具，走的正是本模块的免 Key 抓取通道）；
- *   - office_search_dispatch / run / parse_findings 负责渠道覆盖与取证落盘，
+ *   - office_search_dispatch 负责渠道覆盖与取证落盘（topic / queries / paths 三种用法），
  *     而且在没有子代理工具的部署（别的 product、精简组合）里仍然要能单独跑通。
  *
  * 另外 web_search 的检索由宿主定策略，本模块的多通道能按机器情况换出口（含代理），
@@ -147,7 +147,7 @@ export {
 /**
  * 多条查询的结果按 URL 去重合并，整体截到 maxResults 条。
  *
- * 第十六轮就在这个位置：直查（office_search_run）一条查询一次，多条查询的结果
+ * 第十六轮就在这个位置：直查（office_search_dispatch）一条查询一次，多条查询的结果
  * 要合并成一份清单。与通道无关，所以留在编排层。
  */
 export function mergeSources(results, maxResults) {
@@ -1206,7 +1206,9 @@ export function createWebAccess(ctx, rawOptions, hooks = {}) {
                             ? (() => { throw new WebAccessError('组合里没有 web 服务（ctx.web）。', 'OFFICE_WEB_PROVIDER'); })()
                             : await seamSearch(text, request, maxResults))
                         : await channelSearch(id, text, request, maxResults);
-                    return result;
+                    // 前面几条通道失败过才轮到这条：把失败名单带回去，调用方要照实说
+                    // 「这是兜底」而不是「抓取通道通了」。
+                    return errors.length === 0 ? result : { ...result, fallbackFrom: errors.map((item) => item.id) };
                 } catch (error) {
                     // 查询级失败（这次空手 / 参数不对 / 被取消）不升级成通道状态：
                     // 同一条通道换一条查询仍可能出结果（S-07）。

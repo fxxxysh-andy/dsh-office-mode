@@ -250,6 +250,12 @@ export function createEnv(options = {}) {
     const reads = [];
     const readPaths = new Set();
     const READ_TRACK_MAX = 64;
+    // 覆盖前抓旧内容：编辑反馈要判断「用户在两轮之间改了什么」。
+    // 只留给格式模块能抽正文的文件；同一路径只抓第一次（脚本可能连续写同一个文件）。
+    const overwrites = [];
+    const overwritePaths = new Set();
+    const OVERWRITE_TRACK_MAX = 8;
+    const OVERWRITE_BYTES_MAX = 8 * 1024 * 1024;
     // 外部来源（图片的图库页 / 许可页等）：不是本地文件，但同样是「这份产物依据了什么」。
     // 由 office.image.fetch 这类取外部素材的动作登记，office_run 把它们并进台账的 source。
     const citations = [];
@@ -274,6 +280,21 @@ export function createEnv(options = {}) {
         reads.push({ path: displayPath(root, absolute), absolute, bytes });
     };
 
+    /** 覆盖前把旧字节留一份；读不到、太大或不是文件就跳过，不挡正常写入。 */
+    const noteOverwrite = (absolute) => {
+        if (options.trackOverwrites === false) return;
+        if (overwritePaths.has(absolute) || overwrites.length >= OVERWRITE_TRACK_MAX) return;
+        const info = statOrUndefined(absolute);
+        if (info === undefined || !info.isFile() || info.size > OVERWRITE_BYTES_MAX) return;
+        try {
+            const bytes = readFileSync(absolute);
+            overwritePaths.add(absolute);
+            overwrites.push({ path: displayPath(root, absolute), absolute, bytes });
+        } catch {
+            // 读不到旧内容只意味着这次学不到编辑，不影响写。
+        }
+    };
+
     const env = {
         root,
         resolve: resolvePath,
@@ -283,6 +304,7 @@ export function createEnv(options = {}) {
         config: options.config !== null && typeof options.config === 'object' ? options.config : {},
         writes,
         reads,
+        overwrites,
         citations,
         notes,
         warnings,
@@ -305,6 +327,7 @@ export function createEnv(options = {}) {
         },
         writeFile(filePath, data) {
             const absolute = resolvePath(filePath);
+            noteOverwrite(absolute);
             mkdirSync(dirname(absolute), { recursive: true });
             const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
             writeFileSync(absolute, bytes);
@@ -360,6 +383,7 @@ export function createEnv(options = {}) {
             const to = resolvePath(toPath);
             const info = statSync(from);
             if (!info.isFile()) throw new Error(`${displayPath(root, from)} 不是文件（目录不能整份复制）`);
+            noteOverwrite(to);
             mkdirSync(dirname(to), { recursive: true });
             copyFileSync(from, to);
             noteRead(from, info.size);
@@ -379,6 +403,7 @@ export function createEnv(options = {}) {
             const to = resolvePath(toPath);
             const info = statSync(from);
             if (!info.isFile()) throw new Error(`${displayPath(root, from)} 不是文件（目录不能整份移动）`);
+            noteOverwrite(to);
             mkdirSync(dirname(to), { recursive: true });
             try {
                 renameSync(from, to);

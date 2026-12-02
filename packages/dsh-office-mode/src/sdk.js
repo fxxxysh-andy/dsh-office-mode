@@ -20,8 +20,9 @@ import { imageChannels, imageExtract, imageFetch, imageFromPage, imageInfo, imag
 import { pdfEngines, pdfInfo, pdfPages, pdfText } from './pdf.js';
 import { previewCheck, previewImages, previewPdf } from './preview.js';
 import { pythonCheck, pythonFile, pythonRun } from './python.js';
-import { loadAllFormats, formatByExtension, formatIds } from './registry.js';
-import { renderWritingPlan, writingAudit, writingDeai, writingPlan, writingSignals } from './writing.js';
+import { loadAllFormats, loadFormat, formatByExtension, formatIds } from './registry.js';
+import { renderWritingPlan, writingAudit, writingDeai, writingLint, writingPlan, writingSignals } from './writing.js';
+import { createWritingFeedback } from './writing-feedback.js';
 
 /** 把 `{find, replace}` 的各种写法收敛成数组。 */
 function normalizeEdits(edits) {
@@ -38,6 +39,7 @@ function normalizeEdits(edits) {
 }
 
 const OFFICE_EXTENSIONS = new Set(['.docx', '.xlsx', '.pptx']);
+const TEXT_DOC_RE = /\.(?:md|markdown|txt|text)$/iu;
 
 /**
  * OOXML 文档（也是 ZIP）该用哪个入口读 —— `office.files.read` 的错误里要指对路。
@@ -240,6 +242,7 @@ export async function buildSdk(options) {
     const notes = [];
     const logs = [];
     const warnings = [...env.warnings];
+    const feedback = createWritingFeedback({ root: env.root, memory: config?.memory ?? {} });
 
     const wrap = (id) => {
         const entry = loaded.find((item) => item.entry.id === id)?.entry;
@@ -531,7 +534,37 @@ export async function buildSdk(options) {
             plan: (input, options) => writingPlan(input, options ?? {}),
             audit: (text, planOrOptions) => writingAudit(text, planOrOptions),
             deai: (text, options) => writingDeai(text, options ?? {}),
+            /**
+             * 语言体检（第一百三十三轮）：在 deai 的句式规则之上补结构信号
+             * （小节碎片、连接词骨架、段首同构、空泛收尾、套话密度），只报不改。
+             * 返回 issues 每条都带 code/severity/text/span/section/suggestion，max 默认 6。
+             */
+            lint: (text, options) => writingLint(text, options ?? {}),
             signals: (text) => writingSignals(text),
+            /**
+             * 显式学习一份文档的编辑：拿当前正文与 baseline 比，差异记成本地偏好。
+             * 自动学习在 office_run 覆盖文件时发生；这个入口用于「用户刚在 Word 里改完，
+             * 但这一轮没有重新生成」的情况。只支持 Word / PPT / Markdown / 纯文本。
+             */
+            learn: async (filePath, options) => {
+                const target = typeof filePath === 'string' ? filePath.trim() : '';
+                if (target === '') throw new Error('office.writing.learn：要给一个文件路径。');
+                const entry = formatByExtension(target);
+                if (entry !== undefined) {
+                    const loaded = await loadFormat(entry.id);
+                    if (typeof loaded.module?.textOfBuffer !== 'function') {
+                        throw new Error(`office.writing.learn：${entry.id} 还不能抽正文；目前支持 Word / PPT / Markdown / 纯文本。`);
+                    }
+                    const text = loaded.module.textOfBuffer(env.readFile(target));
+                    return feedback.compare(target, text, { format: entry.id });
+                }
+                if (TEXT_DOC_RE.test(target)) {
+                    return feedback.compare(target, env.readText(target), { format: null });
+                }
+                throw new Error('office.writing.learn：只支持 .docx / .pptx / .md / .txt；PDF、Excel、二进制文件先转成文本再学。');
+            },
+            /** 当前学到的偏好摘要；profile({ clear: true }) 会清空 .office/style。 */
+            profile: (options) => feedback.profile(options ?? {}),
             render: (plan) => renderWritingPlan(plan),
         },
 

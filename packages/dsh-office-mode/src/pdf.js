@@ -23,7 +23,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { displayPath } from './engine/kit.js';
@@ -376,9 +376,44 @@ function scanPdfStrings(raw) {
     return out;
 }
 
+/** 大文件只读头尾各一段：整份 56 MB 同步读 + latin1 字符串会顶出内存峰值。 */
+const PDF_SAMPLE_BYTES = 2 * 1024 * 1024;
+
+/** 从文件头尾各读不超过 PDF_SAMPLE_BYTES 的片段；文件很小时就是整份。 */
+function readPdfSample(absolute, size) {
+    const headLength = Math.min(size, PDF_SAMPLE_BYTES);
+    const tailStart = Math.max(headLength, size - PDF_SAMPLE_BYTES);
+    const fd = openSync(absolute, 'r');
+    try {
+        const head = Buffer.alloc(headLength);
+        if (headLength > 0) readSync(fd, head, 0, headLength, 0);
+        let tail = Buffer.alloc(0);
+        if (size > headLength) {
+            tail = Buffer.alloc(size - tailStart);
+            readSync(fd, tail, 0, tail.length, tailStart);
+        }
+        return { head, tail, size };
+    } finally {
+        closeSync(fd);
+    }
+}
+
+/** 文件内容键：大小 + mtime + 头尾采样；不再为算哈希把整份 PDF 读进内存。 */
+function pdfFingerprint(absolute) {
+    const info = statSync(absolute);
+    const sample = readPdfSample(absolute, info.size);
+    return createHash('sha1')
+        .update(String(info.size))
+        .update(String(Math.trunc(info.mtimeMs)))
+        .update(sample.head)
+        .update(sample.tail)
+        .digest('hex')
+        .slice(0, 12);
+}
+
 /** 轻量解析：页数（退化时用）、字体/图像计数、是否加密、页面尺寸。 */
-function lightParse(bytes) {
-    const raw = bytes.toString('latin1');
+function lightParse(source) {
+    const raw = typeof source === 'string' ? source : source.toString('latin1');
     const count = (re) => (raw.match(re) ?? []).length;
     const counts = [...raw.matchAll(/\/Count\s+(\d+)/g)].map((match) => Number.parseInt(match[1], 10));
     const mediaBox = /\/MediaBox\s*\[\s*([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s*\]/.exec(raw);
@@ -453,11 +488,16 @@ const FITZ_INFO_SCRIPT = [
 export async function pdfInfo(filePath, env, options = {}) {
     const absolute = env.resolve(filePath);
     if (!existsSync(absolute)) throw new Error(`找不到文件：${filePath}`);
-    const bytes = options.bytes ?? readFileSync(absolute);
-    if (!(bytes.length >= 5 && bytes.subarray(0, 5).toString('latin1') === '%PDF-')) {
+    const fileSize = statSync(absolute).size;
+    const provided = Buffer.isBuffer(options.bytes) ? options.bytes : null;
+    const sample = provided !== null && provided.length <= PDF_SAMPLE_BYTES
+        ? { head: provided, tail: Buffer.alloc(0), size: provided.length }
+        : readPdfSample(absolute, fileSize);
+    if (!(sample.head.length >= 5 && sample.head.subarray(0, 5).toString('latin1') === '%PDF-')) {
         throw new Error(`不是 PDF 文件（缺少 %PDF- 头）：${filePath}`);
     }
-    const light = lightParse(bytes);
+    // 头尾采样足够判断加密、元信息与页面尺寸；页数仍优先问 pdfinfo / fitz。
+    const light = lightParse(sample.head.toString('latin1') + sample.tail.toString('latin1'));
     const engines = await pdfEngines();
     const probe = probePdfEngines();
 
@@ -542,7 +582,7 @@ export async function pdfInfo(filePath, env, options = {}) {
     const hasTextLayer = fonts > 0;
     return {
         path: displayPath(env.root, absolute),
-        bytes: bytes.length,
+        bytes: fileSize,
         pages,
         pagesSource,
         pageSizeCm: light.pageSizeCm,
@@ -656,8 +696,7 @@ export async function pdfText(filePath, options = {}, env, cache) {
 export async function pdfPages(filePath, options = {}, env, cache, config = {}) {
     const absolute = env.resolve(filePath);
     if (!existsSync(absolute)) throw new Error(`找不到文件：${filePath}`);
-    const bytes = readFileSync(absolute);
-    const info = await pdfInfo(filePath, env, { bytes, cache });
+    const info = await pdfInfo(filePath, env, { cache });
     if (info.pages <= 0) throw new Error(`读不出页数，无法渲染：${filePath}`);
     if (info.encrypted) throw new Error('这份 PDF 加密了，渲染会失败；请先解密。');
 
@@ -676,7 +715,7 @@ export async function pdfPages(filePath, options = {}, env, cache, config = {}) 
     }
 
     const engine = await pickRenderEngine(config.pdfEngine);
-    const key = createHash('sha1').update(bytes).digest('hex').slice(0, 12);
+    const key = pdfFingerprint(absolute);
     const stem = (basename(absolute).replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]/g, '-').slice(0, 24) || 'doc');
     // 内容键 = 文件内容 + dpi + 格式 + 引擎：同样的参数才会命中，换引擎会重渲染
     // （不同引擎的光栅化结果不完全一样，混用会把「换引擎看看」变成假象）。
@@ -835,9 +874,8 @@ const FITZ_SPLIT_SCRIPT = [
 export async function pdfSplit(filePath, options = {}, env, cache = undefined) {
     const absolute = env.resolve(filePath);
     if (!existsSync(absolute)) throw new Error('找不到文件：' + filePath);
-    const info = await pdfInfo(filePath, env, { cache });
-    if (info.pages <= 0) throw new Error('读不出页数，无法拆分：' + filePath);
-    if (info.encrypted) throw new Error('这份 PDF 加密了，拆不开；请先解密。');
+    const fileSize = statSync(absolute).size;
+    if (fileSize === 0) throw new Error('文件是空的，无法拆分：' + filePath);
     const engines = await pdfEngines();
     if (!engines.render.includes('fitz')) {
         throw new Error('本机没有 PyMuPDF，无法按页拆分 PDF。装一次即可：pip install pymupdf；'
@@ -845,13 +883,15 @@ export async function pdfSplit(filePath, options = {}, env, cache = undefined) {
     }
     const targetBytes = Math.min(64 * 1024 * 1024, Math.max(1, Math.trunc(Number(options.targetBytes) || 4 * 1024 * 1024)));
     const stem = (basename(absolute).replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]/g, '-').slice(0, 24) || 'doc');
-    const digest = createHash('sha1').update(readFileSync(absolute)).digest('hex').slice(0, 12);
+    const digest = pdfFingerprint(absolute);
     const outDir = typeof options.outDir === 'string' && options.outDir.trim() !== ''
         ? env.resolve(options.outDir)
         : cache !== undefined && cache !== null && typeof cache.ensureDir === 'function'
             ? cache.ensureDir('pdf/split-' + stem + '-' + digest + '-' + targetBytes)
             : join(tmpdir(), 'office-pdf-split-' + process.pid + '-' + Date.now().toString(36));
     mkdirSync(outDir, { recursive: true });
+    // 上一次拆分若中途失败，旧的 parts.json 不能当成这次的结果。
+    rmSync(join(outDir, 'parts.json'), { force: true });
     const errPath = join(outDir, 'split.err.txt');
     const result = await runProcess(probePdfEngines().bin.python, ['-c', FITZ_SPLIT_SCRIPT, absolute, outDir, String(targetBytes)], {
         timeoutMs: PROCESS_TIMEOUT_MS,
@@ -859,6 +899,9 @@ export async function pdfSplit(filePath, options = {}, env, cache = undefined) {
     });
     const stderr = String(result.err ?? '').trim().split(/\r?\n/).filter((line) => line !== '').slice(-2).join(' ');
     try { rmSync(errPath, { force: true }); } catch { /* 清不掉也无所谓 */ }
+    if (result.code === 3 || /encrypted/i.test(stderr)) {
+        throw new Error('这份 PDF 加密了，拆不开；请先解密。');
+    }
     if (result.code !== 0) {
         throw new Error('拆分 PDF 失败（PyMuPDF）：' + (stderr || result.error || ('退出码 ' + String(result.code))) + '。');
     }
@@ -893,7 +936,7 @@ export async function pdfSplit(filePath, options = {}, env, cache = undefined) {
         for (const part of parts) cache.noteArtifact();
     }
     return {
-        pages: info.pages,
+        pages: totalPages,
         targetBytes,
         dir: displayPath(env.root, outDir),
         parts: parts.map((part) => ({

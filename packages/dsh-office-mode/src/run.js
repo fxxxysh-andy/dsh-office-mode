@@ -7,11 +7,14 @@
  *
  * @module dsh-office-mode/run
  */
+import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { createCache } from './engine/cache.js';
 import { createEnv, displayPath } from './engine/kit.js';
 import { resolveTheme } from './engine/theme.js';
 import { createMemory } from './memory.js';
+import { createWritingFeedback } from './writing-feedback.js';
+import { writingLint } from './writing.js';
 import { projectDigest, sessionIdOf, signalOf } from './projection.js';
 import { formatByExtension, formatIds, loadFormat } from './registry.js';
 import { buildSdk, isOfficeFile } from './sdk.js';
@@ -21,6 +24,9 @@ const WRAPPER_LINES = 1;
 
 /** 内联脚本在 vm 里的文件名（错误行号按它换算）。 */
 const INLINE_SCRIPT_NAME = 'office-script.js';
+
+/** 会被当作正文体检的纯文本后缀。 */
+const TEXT_DOC_RE = /\.(?:md|markdown|txt|text)$/iu;
 
 function safeJson(value, depth = 0) {
     if (value === undefined) return null;
@@ -171,11 +177,30 @@ async function inspectFile(write, env) {
         format: entry?.id ?? null,
         stats: null,
         outline: [],
+        language: null,
         warnings: [],
         note: null,
         theme: null,
     };
-    if (entry === undefined) return record;
+    if (entry === undefined) {
+        // 纯文本没有格式模块：直接读正文跑结构体检，写 .md/.txt 也能在回执里看到语言问题。
+        if (TEXT_DOC_RE.test(write.path)) {
+            try {
+                const text = env.readText(write.path);
+                if (text.trim() === '') return record;
+                const language = writingLint(text, { max: 6 });
+                record.language = language;
+                const top = language.issues.slice(0, 3);
+                if (top.length > 0) {
+                    record.warnings = ['语言体检：' + top.map((issue) => issue.label + '（' + issue.text.slice(0, 24) + '）').join('；')
+                        + '。完整清单用 office.writing.lint。'];
+                }
+            } catch (error) {
+                record.note = `体检失败：${error instanceof Error ? error.message : String(error)}`;
+            }
+        }
+        return record;
+    }
     const loaded = await loadFormat(entry.id);
     if (loaded.module?.read === undefined) {
         record.note = `无法复检：${loaded.error?.message ?? '模块缺少 read()'}`;
@@ -185,6 +210,7 @@ async function inspectFile(write, env) {
         const report = loaded.module.read(write.path, env);
         record.stats = report?.stats ?? null;
         record.outline = Array.isArray(report?.outline) ? report.outline : [];
+        record.language = report?.language ?? null;
         record.warnings = Array.isArray(report?.warnings) ? report.warnings : [];
         record.theme = report?.theme;
         record.bytes = report?.bytes ?? write.bytes;
@@ -192,6 +218,18 @@ async function inspectFile(write, env) {
         record.note = `复检失败：${error instanceof Error ? error.message : String(error)}`;
     }
     return record;
+}
+
+/** 用格式模块抽正文；不是可读格式就返回空串，不为了反馈去解析二进制。 */
+async function textOfFormat(formatId, buffer) {
+    try {
+        const loaded = await loadFormat(formatId);
+        if (typeof loaded.module?.textOfBuffer !== 'function') return '';
+        const text = loaded.module.textOfBuffer(buffer);
+        return typeof text === 'string' ? text : '';
+    } catch {
+        return '';
+    }
 }
 
 /**
@@ -343,6 +381,54 @@ export async function executeRun(rawArgs, exec, config) {
         sourcePaths.push(`${citation.url}${license}`);
     }
 
+    // ── 编辑反馈：覆盖前抓到的旧内容 vs 这次写出的新内容 ───────────────────
+    //
+    // 第一次写出只记 baseline；之后某次覆盖时，若「旧内容 ≠ baseline」，
+    // 说明用户在两轮之间动过，先学这段差异，再把 baseline 更新成新内容。
+    // 这样模型自己的重写不会被当成用户偏好。纯本地，不联网，正文不进三层记忆。
+    const feedbackSummary = { dir: null, learned: 0, created: 0, docs: 0, lessons: [], error: null };
+    try {
+        const feedback = createWritingFeedback({ root: cwd, memory: config.memory ?? {} });
+        feedbackSummary.dir = displayPath(cwd, feedback.paths.dir);
+        const overwriteByPath = new Map(env.overwrites.map((item) => [item.path, item]));
+        const textDoc = TEXT_DOC_RE;
+        for (const write of writes.slice(0, 8)) {
+            const entry = formatByExtension(write.path);
+            if (entry === undefined && !textDoc.test(write.path)) continue;
+            let afterText = '';
+            try {
+                const buffer = readFileSync(env.resolve(write.path));
+                afterText = entry === undefined ? buffer.toString('utf8') : await textOfFormat(entry.id, buffer);
+            } catch {
+                continue;
+            }
+            if (afterText.trim() === '') continue;
+            feedbackSummary.docs += 1;
+            const before = overwriteByPath.get(write.path);
+            let outcome;
+            if (before === undefined) {
+                outcome = feedback.remember(write.path, afterText, { format: entry?.id });
+            } else {
+                let beforeText = '';
+                try {
+                    beforeText = entry === undefined ? before.bytes.toString('utf8') : await textOfFormat(entry.id, before.bytes);
+                } catch {
+                    beforeText = '';
+                }
+                outcome = beforeText.trim() === ''
+                    ? feedback.remember(write.path, afterText, { format: entry?.id })
+                    : feedback.learnOverwrite(write.path, beforeText, afterText, { format: entry?.id });
+            }
+            if (outcome?.learned === true) feedbackSummary.learned += 1;
+            if (outcome?.code === 'baseline-created') feedbackSummary.created += 1;
+            for (const lesson of outcome?.lessons ?? []) {
+                if (feedbackSummary.lessons.length < 4 && !feedbackSummary.lessons.includes(lesson)) feedbackSummary.lessons.push(lesson);
+            }
+        }
+    } catch (error) {
+        feedbackSummary.error = error instanceof Error ? error.message : String(error);
+    }
+
     // clearedAfter 表示「这次调用把缓存清空了」；keepCache 默认跟随配置（默认保留），
     // 只有显式 keepCache:false 或配置里关了保留才会清。清空时目录本身一起删掉。
     const keepAfter = args.keepCache !== undefined ? args.keepCache === true : config.keepCache;
@@ -399,6 +485,16 @@ export async function executeRun(rawArgs, exec, config) {
     // 脚本来自文件时把它报出来：失败时模型才知道该去改哪一份（行号是**那份文件**里的行号）。
     if (scriptLabel !== undefined) result.scriptFile = scriptLabel;
     if (failure !== undefined) result.error = failure;
+    if (feedbackSummary.docs > 0 || feedbackSummary.error !== null) {
+        result.feedback = {
+            dir: feedbackSummary.dir,
+            docs: feedbackSummary.docs,
+            learned: feedbackSummary.learned,
+            created: feedbackSummary.created,
+            lessons: feedbackSummary.lessons,
+            ...(feedbackSummary.error === null ? {} : { error: feedbackSummary.error }),
+        };
+    }
 
     // ── 记忆：把这次写出的文件登记进台账，并把热记忆带回反馈 ──────────────
     //

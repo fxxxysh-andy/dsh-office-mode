@@ -314,7 +314,7 @@ export function parseFindings(markdown, typeId, topic) {
         // 只在**一条结论都没有**时说这句话。有真结论时它只是噪声 ——
         // 「哪些渠道还缺」由上面的 coverage 那句更准地报出来。
         notes.push(emptyChannels.length + ' 个渠道只写了「未找到」或没有任何条目：' + emptyChannels.join('、')
-            + ' —— 这不等于「没有资料」，先确认检索通道是通的（office_search_run 直查一轮再派工）。');
+            + ' —— 这不等于「没有资料」，先确认检索通道是通的（office_search_dispatch 直查一轮再派工）。');
     }
     if (findings.length === 0) {
         notes.push('没有解析出任何结论条目：确认文件是 Markdown，且每条结论是 - 或 1. 开头的列表项。');

@@ -2,7 +2,7 @@
  * 知识库图片资产安全读取的测试。
  *
  * 覆盖：assets/ 前缀与 .. 拦截、realpath 根内校验（符号链接/目录联接逃逸）、
- * 只按魔数认 PNG/JPEG/GIF/WebP、扩展名不参与 MIME、大小上限、空文件与错误码。
+ * 只按魔数认 PNG/JPEG/GIF/WebP/AVIF、扩展名不参与 MIME、大小上限、空文件与错误码。
  *
  * 跑法：node test/image-asset.mjs
  */
@@ -28,6 +28,27 @@ async function check(name, fn) {
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lzq1WQAAAABJRU5ErkJggg==', 'base64');
 // 最小 GIF：GIF89a + 宽高 1×1。
 const GIF = Buffer.concat([Buffer.from('GIF89a', 'ascii'), Buffer.from([1, 0, 1, 0, 0, 0, 0])]);
+
+/** ftyp + meta/iprp/ipco/ispe 的最小 AVIF（只够嗅探读宽高，不解码）。 */
+function boxOf(type, payload) {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(8 + payload.length, 0);
+    head.write(type, 4, 'ascii');
+    return Buffer.concat([head, payload]);
+}
+function fullBoxOf(type, payload) {
+    return boxOf(type, Buffer.concat([Buffer.alloc(4), payload]));
+}
+function avifOf(width, height) {
+    const dims = Buffer.alloc(8);
+    dims.writeUInt32BE(width, 0);
+    dims.writeUInt32BE(height, 4);
+    const ftyp = boxOf('ftyp', Buffer.concat([
+        Buffer.from('avif', 'ascii'), Buffer.alloc(4), Buffer.from('mif1miaf', 'ascii'),
+    ]));
+    const meta = fullBoxOf('meta', boxOf('iprp', boxOf('ipco', fullBoxOf('ispe', dims))));
+    return Buffer.concat([ftyp, meta]);
+}
 
 await check('normalizeAssetRelative：只接受 assets/ 下的规范相对路径', async () => {
     assert.equal(normalizeAssetRelative('assets/a.png').ok, true);
@@ -65,6 +86,20 @@ await check('GIF 魔数被接受', async () => {
         const got = await readSafeAsset({ root, relativePath: 'assets/a.gif' });
         assert.equal(got.ok, true);
         assert.equal(got.mime, 'image/gif');
+    } finally {
+        await rm(root, { recursive: true, force: true });
+    }
+});
+
+await check('AVIF 魔数被接受：content-type 是 image/avif', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'asset-'));
+    try {
+        await mkdir(join(root, 'assets'));
+        await writeFile(join(root, 'assets', 'a.avif'), avifOf(64, 32));
+        const got = await readSafeAsset({ root, relativePath: 'assets/a.avif' });
+        assert.equal(got.ok, true, JSON.stringify(got));
+        assert.equal(got.mime, 'image/avif');
+        assert.equal(assetSecurityHeaders(got.mime, got.size)['content-type'], 'image/avif');
     } finally {
         await rm(root, { recursive: true, force: true });
     }

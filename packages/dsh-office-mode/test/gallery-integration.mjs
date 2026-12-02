@@ -13,6 +13,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { resolveConfig } from '../src/config.js';
+import { createMemory, resolveMemoryConfig } from '../src/memory.js';
 import { buildTools } from '../src/tools.js';
 import { noteWorkspace, registerMemoryView, KB_ASSET_PATH } from '../src/view.js';
 import { GALLERY_PATH } from '../src/gallery-routes.js';
@@ -61,6 +62,25 @@ await check('resolveConfig：gallery 默认 off/none，显式配置被收口，g
     assert.equal(cfg.gallery.imageEmbedding.dimensions, 1024);
 });
 
+await check('createMemory：memory.galleryDir 生效，图库不回落成 KB 旁边的 gallery/', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'gi-dir-'));
+    try {
+        const kbDir = join(base, 'kb');
+        const galleryDir = join(base, 'pics');
+        const memoryConfig = { dir: join(base, 'memory'), kbDir, galleryDir };
+        const config = resolveConfig({ memory: memoryConfig, gallery: {} });
+        assert.equal(config.memory.galleryDir, galleryDir);
+        // config.js 保留了 galleryDir，createMemory 自己的 resolveMemoryConfig 也必须保留；
+        // 少这一层时工具会去搜 kbDir 的兄弟目录 gallery/，用户配的图库永远命中为空。
+        assert.equal(resolveMemoryConfig(memoryConfig).galleryDir, galleryDir);
+        const instance = createMemory({ root: base, memory: memoryConfig });
+        assert.equal(instance.galleryDir, resolve(galleryDir));
+        assert.equal((await instance.gallery().status()).root, resolve(galleryDir));
+    } finally {
+        await rm(base, { recursive: true, force: true });
+    }
+});
+
 await check('office_memory gallery：add → tag → search → status 全链路，未配置就说未配置', async () => {
     const base = await mkdtemp(join(tmpdir(), 'gi-'));
     try {
@@ -95,6 +115,8 @@ await check('office_memory gallery：add → tag → search → status 全链路
         const status = await memoryTool.execute({ action: 'gallery', op: 'status' }, exec);
         assert.match(status.text, /图文对齐：未配置/);
         assert.equal(status.value.status.imageEmbedding.configured, false);
+        // 工具这条链路曾经把 galleryDir 吞掉：状态里报的是 D:/gallery 而不是配置的目录。
+        assert.equal(status.value.status.root, resolve(join(base, 'pics')));
 
         const describe = await memoryTool.execute({ action: 'gallery', op: 'describe', id }, exec);
         assert.equal(describe.ok, false);

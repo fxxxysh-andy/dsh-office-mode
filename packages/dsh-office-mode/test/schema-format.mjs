@@ -118,8 +118,7 @@ const toolRejects = (name) => async (args) => {
     }
 };
 const memoryRejects = toolRejects('office_memory');
-const webSearchRejects = toolRejects('office_web_search');
-const searchRunRejects = toolRejects('office_search_run');
+const dispatchRejects = toolRejects('office_search_dispatch');
 
 /** 纯常量层的拒绝（tier 的 strictTierOf 就是这么规定的）。 */
 const tierRejects = (value) => {
@@ -253,84 +252,69 @@ const REGISTRY = [
         why: '不是数组时按「没传」处理（tools.js 的 `Array.isArray(args.source) ? args.source : null`）——三态里的「没传」与「传空数组」是刻意分开的',
     },
     {
-        tool: 'office_web_search', param: 'queries',
+        tool: 'office_search_dispatch', param: 'queries',
         valid: (value) => Array.isArray(value) && value.length >= 1 && value.length <= 5,
         cases: [[['a'], 'ok'], [['a', 'b', 'c', 'd', 'e'], 'ok'], [[], 'reject'], [['a', 'b', 'c', 'd', 'e', 'f'], 'tolerated'], ['一条查询', 'tolerated']],
-        reject: (value) => webSearchRejects({ queries: value }),
+        reject: (value) => dispatchRejects({ queries: value }),
         why: '超过 5 条被 slice 到 5（tools.js 的 WEB_SEARCH_MAX_QUERIES）；非数组被当成单条查询。schema 声明的类型是 array —— 按 schema 校验输入的宿主会更早拒绝',
     },
     {
-        tool: 'office_web_search', param: 'maxResults',
+        tool: 'office_search_dispatch', param: 'maxResults',
         valid: inRange([1, 20]),
         cases: [[8, 'ok'], [1, 'ok'], [0, 'tolerated'], [21, 'tolerated'], ['abc', 'tolerated']],
         why: '越界与不是数的值被收敛到 1-20 或默认 8（tools.js 的 `Math.max(1, Math.min(20, …))`）——少取几条来源不是格式错误',
     },
     {
-        tool: 'office_web_search', param: 'sites',
+        tool: 'office_search_dispatch', param: 'sites',
         valid: isSites,
         cases: [['academic', 'ok'], [false, 'ok'], [['arxiv.org'], 'ok'], ['nope', 'tolerated'], ['academic/book', 'tolerated']],
         why: '认不出的类型 id 选不出任何站点（site-catalog.js 的 selectSiteEntries 只认 SITE_TYPE_IDS），这一轮等于不限定并退回泛搜',
     },
     {
-        tool: 'office_web_fetch', param: 'url',
-        valid: isUrl,
-        cases: [['https://example.com', 'ok'], ['http://a.b/c', 'ok'], ['not a url', 'reject'], ['ftp://x', 'reject'], ['', 'reject']],
-        // 探针走**真的校验函数**（web.js 的 validateUrl），不是把 valid 取反 ——
-        // 取反的话这条的违反率定义上恒为 0（复核 瑕疵 4）。
-        reject: async (value) => {
-            try {
-                validateUrl(value);
-                return false;
-            } catch {
-                return true;
-            }
-        },
-    },
-    {
-        tool: 'office_web_fetch', param: 'preprocess',
+        tool: 'office_search_dispatch', param: 'preprocess',
         vocabulary: PREPROCESS_MODES,
         valid: emptyOk(inList(PREPROCESS_MODES)),
         cases: [['article', 'ok'], ['off', 'ok'], ['' , 'ok'], ['raw', 'tolerated'], ['ARTICLE', 'tolerated']],
         why: '认不出的强度退回默认 article（web-preprocess.js 的 resolvePreprocessOptions）——预处理强度是「省 token」的旋钮，不是安全性边界',
     },
     {
-        tool: 'office_search_run', param: 'queries',
+        tool: 'office_search_dispatch', param: 'queries',
         valid: (value) => Array.isArray(value) && value.length >= 1 && value.length <= 5,
         cases: [[['a'], 'ok'], [['a', 'b', 'c', 'd', 'e'], 'ok'], [[], 'reject'], [['a', 'b', 'c', 'd', 'e', 'f'], 'tolerated'], ['一条查询', 'tolerated']],
-        reject: (value) => searchRunRejects({ queries: value }),
-        why: '与 office_web_search 同一条口径：超过 5 条被 slice 到 5、非数组按单条处理（tools.js 的 executeSearchRun 与 executeWebSearch）',
+        reject: (value) => dispatchRejects({ queries: value }),
+        why: '与 queries 直查同一条口径：超过 5 条被 slice 到 5、非数组按单条处理（tools.js 的 executeSearchRun）',
     },
     {
-        tool: 'office_search_run', param: 'maxResults',
+        tool: 'office_search_dispatch', param: 'maxResults',
         valid: inRange([1, 20]),
         cases: [[8, 'ok'], [20, 'ok'], [0, 'tolerated'], [99, 'tolerated'], ['abc', 'tolerated']],
         why: '越界被收敛到 1-20（tools.js 的 executeSearchRun），不是数字时按设置页的默认值',
     },
     {
-        tool: 'office_search_run', param: 'fetchPages',
+        tool: 'office_search_dispatch', param: 'fetchPages',
         valid: inRange([0, 5]),
         cases: [[2, 'ok'], [0, 'ok'], [9, 'tolerated'], [-1, 'tolerated'], ['x', 'tolerated']],
         why: '越界被收敛到 0-5（tools.js 的 executeSearchRun），不是数字时按设置页的默认值',
     },
     {
-        tool: 'office_search_run', param: 'provider',
+        tool: 'office_search_dispatch', param: 'provider',
         vocabulary: PROVIDER_IDS,
         valid: emptyOk(inList(PROVIDER_IDS)),
         cases: [['duckduckgo', 'ok'], ['bocha', 'ok'], ['', 'ok'], ['nope', 'tolerated'], ['DuckDuckGo', 'tolerated']],
         why: '认不出的通道名退回设置页的顺序自动挑（web-providers.js 的 resolveProviderOrder 会过滤掉未知名）——通道名拼错不该让整次检索失败',
     },
     {
-        tool: 'office_search_run', param: 'preprocess',
+        tool: 'office_search_dispatch', param: 'preprocess',
         vocabulary: PREPROCESS_MODES,
         valid: emptyOk(inList(PREPROCESS_MODES)),
         cases: [['article', 'ok'], ['plain', 'ok'], ['', 'ok'], ['raw', 'tolerated'], ['PLAIN', 'tolerated']],
         why: '与抓取工具同一条口径：认不出的强度退回默认 article（web-preprocess.js）',
     },
     {
-        tool: 'office_search_run', param: 'sites',
+        tool: 'office_search_dispatch', param: 'sites',
         valid: isSites,
         cases: [['code', 'ok'], [true, 'ok'], [['github.com'], 'ok'], ['nope', 'tolerated'], ['code/book', 'tolerated']],
-        why: '与 office_web_search 同一条口径：认不出的类型 id 等于不限定（site-catalog.js 只认 SITE_TYPE_IDS）',
+        why: '与 queries 直查同一条口径：认不出的类型 id 等于不限定（site-catalog.js 只认 SITE_TYPE_IDS）',
     },
     {
         tool: 'office_search_dispatch', param: 'type',
@@ -340,7 +324,7 @@ const REGISTRY = [
         why: '认不出的内容类型退回「按主题文字自动判断」（search-routes.js 的 byId 查不到就不当类型用）——自动判断本来就是这个参数的默认行为',
     },
     {
-        tool: 'office_parse_findings', param: 'type',
+        tool: 'office_search_dispatch', param: 'type',
         vocabulary: CONTENT_TYPE_IDS,
         valid: emptyOk(inList(CONTENT_TYPE_IDS)),
         cases: [['knowledge', 'ok'], ['manual', 'ok'], ['', 'ok'], ['nope', 'tolerated'], ['KNOWLEDGE', 'tolerated']],
@@ -515,7 +499,7 @@ await check('正向控制：合法用例的探针不许「一律拒绝」（否�
     // **一条合法用例**过一遍探针，要求它**不**被拒绝。
     //
     // 两个例外照实登记（它们的合法用例要真的走网络，不拿网络当判据）：
-    const NETWORK_BOUND = new Set(['office_web_search.queries', 'office_search_run.queries']);
+    const NETWORK_BOUND = new Set(['office_search_dispatch.queries']);
     let controlled = 0;
     const skipped = [];
     for (const entry of REGISTRY) {
